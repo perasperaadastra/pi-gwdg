@@ -10,7 +10,7 @@
 | `PI_GWDG_DEBUG` | No | Set to `1` for debug logging |
 | `PI_GWDG_HIDE_FOOTER` | No | Set to `1` to suppress rate-limit status in footer |
 | `PI_GWDG_FOOTER_TIMEOUT` | No | Seconds before the footer status auto-clears (default: `60`). Set to `0` to never auto-clear. |
-| `PI_GWDG_MAX_RATE_LIMIT_WAIT_SEC` | No | Max seconds to wait for a quota reset on a 429 before cancelling the request instead (default: `3600`, clamped `0`–`86400`). `0` = never wait (fail on first 429). See [Rate Limits](./rate-limiting.md). |
+| `PI_GWDG_MAX_RATE_LIMIT_WAIT_SEC` | No | Max seconds to wait for a quota reset on a 429 before cancelling the request instead (default: `3600`, clamped `0`–`86400`). `0` = never wait (fail on first 429). It is a budget for the **whole request**, not per retry round: the loop stops once the cumulative wait plus the next reset would exceed it. See [Rate Limits](./rate-limiting.md). |
 | `PI_GWDG_EMIT_RATE_LIMIT_EVENTS` | No | Set to `1` to emit rate limit data on the shared pi event bus (opt-in). See [Cross-Extension Rate Limit Access](./events.md). |
 | `PI_GWDG_SHARED_STATE` | No | Share rate-limit state between concurrent pi sessions (default: on). `0`/`false` disables, `1`/`true` enables. See [Cross-Session Rate Limit Coordination](./rate-limiting.md#cross-session-rate-limit-coordination). |
 | `PI_GWDG_SHARED_STATE_DIR` | No | Directory for the shared state file. Default: `$XDG_RUNTIME_DIR/pi-gwdg`, falling back to `${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/extensions/gwdg-state`. |
@@ -35,7 +35,8 @@ Environment variables take precedence over both.
   // Footer status auto-clear in seconds (default: 60, 0 = never)
   "footerTimeoutSec": 60,
   // Max seconds to wait for a quota reset on a 429 before cancelling instead
-  // (default: 3600, clamped 0–86400; 0 = never wait, fail on first 429)
+  // (default: 3600, clamped 0–86400; 0 = never wait, fail on first 429).
+  // A budget for the whole request, not per retry round.
   "maxRateLimitWaitSec": 3600,
   // Hide footer status entirely (default: false)
   "hideFooter": false,

@@ -44,10 +44,10 @@ pi-gwdg/
 
 | Event | Purpose | Sync/Async |
 |-------|---------|------------|
-| `after_provider_response` | Extract per-window rate-limit headers (`x-ratelimit-*-{minute,hour,day,month}`) from **successful** responses; update footer with remaining quota (auto-clear after `footerTimeoutSec`); emit event-bus events (`pi:rate-limits`); manage auto-clear timer. Ignores responses while the active model belongs to another provider (the event carries no provider — see [Provider scoping](./rate-limit-internals.md#provider-scoping)). 429 handling is done by the `fetch` interceptor (see [rate-limit-internals.md](./rate-limit-internals.md)). | Sync |
+| `after_provider_response` | Extract per-window rate-limit headers (`x-ratelimit-*-requests-{10s,hour,day}`, plus a legacy `month` if sent) from **successful** responses; update footer with remaining quota (auto-clear after `footerTimeoutSec`); emit event-bus events (`pi:rate-limits`); manage auto-clear timer. Ignores responses while the active model belongs to another provider (the event carries no provider — see [Provider scoping](./rate-limit-internals.md#provider-scoping)). 429 handling is done by the `fetch` interceptor (see [rate-limit-internals.md](./rate-limit-internals.md)). | Sync |
 | `message_end` | Capture UI ctx; clear a stale rate-limit banner on any finalized assistant message; observe a terminal assistant `stopReason: "error"` (429) **from the GWDG provider** as a notification fallback; on the cancel path, rewrite the GWDG error message into the user-facing cancel report, which also suppresses pi's auto-retry (see [rate-limit-internals.md](./rate-limit-internals.md)). Returns `{ message }` to mutate the finalized message. | Sync |
 | `agent_end` | Per-run fallback for the notification + banner clear (covers paths where `message_end` is not emitted for error outputs); provider-scoped like `message_end`. | Sync |
-| `session_start` | Capture UI ctx early; install custom autocomplete provider for `/gwdg-settings <scope>` argument completion (`project`/`global`). | Async |
+| `session_start` | Capture UI ctx early; re-install the fetch interceptor if pi has replaced `globalThis.fetch` since load; install custom autocomplete provider for `/gwdg-settings <scope>` argument completion (`project`/`global`). | Async |
 | `session_shutdown` | Cancel footer auto-clear + rate-limit banner timers; clear GWDG status indicator and banner widget; clear debug context. | Sync |
 
 ## Model Mapping
@@ -62,7 +62,7 @@ pi-gwdg/
 - pi-search-hub pattern: global (`${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/extensions/gwdg.json`) + project (`.pi/gwdg.json`) merge, module-level mutable state, TTL-guarded refresh (10s), env-var overlay.
 - **Model overrides merge:** Merged additively — global overrides are the base, project overrides layer on top. An empty `{}` at either level does NOT wipe overrides from the other level.
 - Env overlays: `PI_GWDG_DEBUG`, `PI_GWDG_HIDE_FOOTER`, `PI_GWDG_FOOTER_TIMEOUT`, `PI_GWDG_MAX_RATE_LIMIT_WAIT_SEC`, `PI_GWDG_EMIT_RATE_LIMIT_EVENTS`, `PI_GWDG_SHARED_STATE`, `PI_GWDG_SHARED_STATE_DIR`, `PI_GWDG_SHARED_STATE_JITTER_MS`.
-- `maxRateLimitWaitSec` (default 3600, clamped 0–86400 in `setSetting`; 0 = never wait): max seconds to wait for a 429 reset before cancelling. Read via `getMaxRateLimitWaitSec()`.
+- `maxRateLimitWaitSec` (default 3600, clamped 0–86400 in `setSetting`; 0 = never wait): max seconds to wait for a 429 reset before cancelling. A budget for the **whole request**, not per retry round (see [rate-limit-internals.md](./rate-limit-internals.md#429-flow-fetch-interceptor)), plus a round cap on a peer-held hour window. Read via `getMaxRateLimitWaitSec()`.
 - `sharedRateLimitState` (default **true**): cross-session coordination on/off. Read via `isSharedRateLimitStateEnabled()`. Unlike the older opt-in flags, its env var is **tri-state** (`envBool`: `1`/`true`, `0`/`false`, unset) because a default-on setting needs an off switch too.
 - `sharedStateDir` (default `""` = auto) / `sharedStateJitterMs` (default 1000, clamped 0–60000). Read via `getConfiguredSharedStateDir()` / `getSharedStateJitterMs()`.
 - **Adding a setting touches five places** here — the `GwdgConfig` field (with an env-var doc comment), `getDefaultConfig()`, the `refreshConfig()` env overlay, a clamping branch in `setSetting()`, and a convenience accessor — plus, in `index.ts`, a `/gwdg-settings` item, an `applySettingChange` case, the persist-on-close `settings` object, and a `/gwdg-status` line. Omitting it from the persist object means the toggle applies live and is then silently lost on close.
@@ -77,18 +77,41 @@ pi-gwdg/
 
 ## Rate Limit Header Extraction (`extensions/rate-limits.ts`)
 
-Per-window quotas from `x-ratelimit-*-{minute,hour,day,month}` headers. Each window's `reset`:
-- `minute` — seconds until next minute boundary (`:00` seconds)
-- `hour` — seconds until next hour boundary (`:00:00`)
-- `day` — seconds until next midnight UTC
-- `month` — seconds until 1st of next month, midnight UTC
+Per-window quotas from `x-ratelimit-*-requests-{10s,hour,day}` headers (live
+GWDG scheme, verified 2026-10-29, 2026-11-03 and 2026-11-10; the shortest window
+is 10 s — there is no minute window). A window needs all three of
+limit/remaining/reset to be parsed; there is no computed fallback, because the
+header values are wall-clock formulas and a guess was worse than a gap. **What
+those values mean differs per window** — see
+[rate-limiting.md](./rate-limiting.md#sub-day-reset-headers-are-not-countdowns):
+- `tenSeconds` — seconds to the next 10 s wall boundary + 10 (a formula, no countdown)
+- `hour` — seconds to the next calendar hour + 3600 (a formula, no countdown)
+- `day` — exact delta to server-local midnight (23:00 UTC). That describes the
+  **header** (and the footer's day `⏱`); the day *counter* ages out like the sub-day
+  ones, so a day-bound 429 waits on `retry-after` (see
+  [rate-limiting.md](./rate-limiting.md#the-limiters-behind-the-headers)).
+- `month` — **legacy-optional**: the API stopped sending this window by 2026-11-10.
+  Parsed and displayed if present, never required.
+
+Client-side predictor for when a slot frees (fed by `recordAcceptedRequest`):
+`slidingWindowResetSec(windowMs, limit)` — 0 while this session's own accepted
+requests do not fill the window (a local slot is free, so an exhausted window is
+somebody else's), else the moment the request that *overflows* the window ages
+out. The footer uses it for both sub-day windows, gated on `remaining <= 0`; the
+interceptor uses the hour form to decide whether a local bound exists at all
+(own count ≥ limit) or whether only the server's `retry-after` hint and the
+per-request budget bound the loop. Under sustained own traffic it degenerates to
+`window/limit` (≈3.3 s for the 10 s window), which is the measured steady-state
+admission rate.
 
 **Exported types for cross-extension consumption:**
 - `ProviderRateLimitEvent` — emitted on every provider response via `pi:rate-limits`
 - `ProviderRateLimitedEvent` — emitted on 429 via `pi:rate-limited` (extends `ProviderRateLimitEvent` with non-null `retryAfter`)
 - `RateLimitState`, `RateLimitWindows` — raw state types
 
-**`extractRetryAfter`** checks `retry-after` header first, falls back to `ratelimit-reset`.
+**`extractRetryAfter`** checks `retry-after` header first, falls back to `ratelimit-reset`. Treat the value as a hint (1–8 s on 429s, sometimes too short — honouring it exactly still drew a 429 in 2 of 3 measured rounds), not as the true reset.
+
+**`parseBindingWindow`** maps the 429 body text (`"user hourly request limit reached (900 of 900)"`) to the window that actually binds. It exists because `retry-after` is small for every window: the interceptor picks the wait from this window, not from `retry-after` alone.
 
 ## Debug Logging (`extensions/debug.ts`)
 

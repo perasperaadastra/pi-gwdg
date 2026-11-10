@@ -10,11 +10,12 @@
  * Successful responses: `after_provider_response` extracts the per-window
  * `x-ratelimit-*` headers and renders remaining quota in the status footer.
  *
- * 429 responses: these are handled entirely INSIDE the OpenAI SDK — it retries
- * non-2xx responses, honouring `Retry-After`, within a single request. As a
- * result NO pi extension event ever observes an in-flight 429:
- *   - `after_provider_response` only fires for the final 2xx (the SDK never
- *     calls `onResponse` for the intermediate 429s).
+ * 429 responses: no pi extension event ever observes an in-flight 429.
+ * pi-ai (1.5.1 verified) calls the OpenAI SDK with `maxRetries: 0` and retries
+ * in its own `retryProviderRequest`, so the SDK still throws on the non-2xx —
+ * which means:
+ *   - `after_provider_response` only fires for a response that is handed back
+ *     (`.withResponse()` rejects on 429, so `onResponse` never runs for it).
  *   - `message_end` / `agent_end` only carry the final assistant message
  *     (success, or a terminal error once retries are exhausted).
  * We verified this empirically: 5 proxied 429s produced zero extension events.
@@ -34,10 +35,16 @@
  *     countdown to the reset is shown meanwhile, in our own keyed widget above
  *     the editor (see "Rate-limit banner" below).
  *   - If the reset is further away than `maxRateLimitWaitSec`: set
- *     `x-should-retry: false` so the SDK does NOT retry and fails immediately,
+ *     `x-should-retry: false` so the retry layer does NOT retry and fails
+ *     immediately (pi-ai 1.5.1's `retryProviderRequest` reads this header from
+ *     the error via `isRetryableProviderError`, mirroring the SDK convention),
  *     rather than blocking until a far-off quota reset. (`maxRateLimitWaitSec: 0`
  *     fails on the first 429.) The cancelled turn's error message carries the
  *     full explanation (reset time, budget, how to change it).
+ *   - The wait path is bounded by `maxRateLimitWaitSec` as a per-request budget
+ *     (not per round): once the cumulative wait would exceed it, the cancel path
+ *     runs with its own report. A window held by another consumer of the key
+ *     would otherwise loop forever at one cheap 429 per round.
  *
  * `globalThis` is a single realm-wide object, so this avoids the module-
  * duplication trap that made the earlier `OpenAI.prototype` monkey-patch a
@@ -77,7 +84,7 @@ import { DynamicBorder, getSelectListTheme, getSettingsListTheme, ExtensionInput
 import { Container, Loader, SelectList, SettingsList, getKeybindings, isKeyRelease, type AutocompleteItem, type TUI } from "@earendil-works/pi-tui";
 import { join } from "node:path";
 import { loadModelsFromCache, fetchModelsFromApi, fetchModelDemand, saveModelsToCache } from "./models.js";
-import { extractRateLimitsFromHeaders, extractRetryAfter, getRateLimitState, setRateLimitState, clearRetryAfter } from "./rate-limits.js";
+import { extractRateLimitsFromHeaders, extractRetryAfter, parseBindingWindow, getRateLimitState, setRateLimitState, clearRetryAfter, recordAcceptedRequest, slidingWindowResetSec } from "./rate-limits.js";
 import { refreshConfig, config, apiKey as cfgApiKey, isRateLimitEmitEnabled, getFooterTimeoutMs, getMaxRateLimitWaitSec, isSharedRateLimitStateEnabled, getSharedStateJitterMs, setSetting, persistSettings, recordProviderRegistration, setModelOverride, removeModelOverride, getOverrideModelIds, getModelOverride, } from "./config.js";
 import { readSharedRateLimitState, publishSharedRateLimitState, getSharedStateDiagnostics } from "./shared-state.js";
 import { debug, trace, setDebugCtx, clearDebugCtx } from "./debug.js";
@@ -90,7 +97,7 @@ const ENV_VAR_KEY = "GWDG_API_KEY";
 /**
  * Format a reset value for a given window.
  * Shows appropriate granularity:
- *   minute  → seconds (e.g. "38s")
+ *   tenSeconds → seconds (e.g. "17s")
  *   hour    → minutes (e.g. "2m"), with seconds for <1m
  *   day     → hours (e.g. "1h"), with minutes for <1h
  *   month   → days (e.g. "3d"), with hours for <1d
@@ -99,7 +106,7 @@ function formatWindowReset(window: string, seconds: number) {
     if (seconds === undefined || seconds === null || seconds <= 0)
         return "";
     switch (window) {
-        case "minute":
+        case "tenSeconds":
             return `${Math.round(seconds)}s`;
         case "hour": {
             const m = Math.floor(seconds / 60);
@@ -163,18 +170,19 @@ function scheduleFooterClear(key: string, ctx: { ui: { setStatus: (k: string, v:
 // ---------------------------------------------------------------------------
 
 /**
- * Most recent ExtensionCommandContext captured from an event handler. The
+ * Most recent ExtensionContext captured from an event handler. The
  * global-fetch wrapper runs outside any event context, so it borrows this to
  * reach `ctx.ui.setWidget` / `ctx.ui.notify` / `ctx.ui.setStatus`. Refreshed by
  * every handler; the TUI it points at stays valid for the life of the session.
  */
-let feedbackCtx: import("@earendil-works/pi-coding-agent").ExtensionCommandContext | null = null;
+let feedbackCtx: import("@earendil-works/pi-coding-agent").ExtensionContext | null = null;
 
 /**
  * Set by the fetch interceptor when it decides to CANCEL a 429 (reset beyond the
  * configured max wait) rather than wait+retry. pi's agent-session auto-retry is
- * a layer ABOVE the OpenAI SDK — the SDK's `x-should-retry: false` stops the
- * SDK's own retry, but pi would still re-run the request up to `retry.maxRetries`
+ * a layer ABOVE the OpenAI SDK — `x-should-retry: false` stops pi-ai's
+ * `retryProviderRequest` from retrying (it mirrors the SDK's header convention),
+ * but pi would still re-run the request up to `retry.maxRetries`
  * times because it classifies the failure purely from the assistant
  * `errorMessage` text (a "429"/"rate limit" message matches its RETRYABLE
  * pattern). We consume this flag in `message_end` to rewrite the errorMessage so
@@ -192,8 +200,34 @@ let pendingRateLimitCancel = false;
  * prose. Set alongside `pendingRateLimitCancel`, consumed (and cleared) by the
  * rewrite; `null` means "cancelled but we don't know the numbers", which yields
  * a shorter generic message.
+ *
+ * Three reasons can cancel a request, and the report must say which:
+ *   - "budget":    the reset is further away than `maxRateLimitWaitSec`.
+ *   - "exhausted": every individual reset was within budget, but the loop stopped
+ *                  anyway. `stopped` says why: the whole `maxRateLimitWaitSec`
+ *                  budget was spent (`"budget"`), or the peer-held rounds ran out
+ *                  (`"rounds"`, see PEER_HELD_WINDOW_MAX_ROUNDS). Reporting the
+ *                  latter as a budget overrun would be a lie — most of the budget
+ *                  is left. `rounds` is how many retries had been issued.
+ *                  `peerHeld` names the window that is exhausted by somebody other
+ *                  than this session's own requests (hour, or the day/month
+ *                  windows one session cannot fill), so the report can say that
+ *                  each round waited only the server's short `retry-after` hint
+ *                  instead of implying a local slot was ageing out.
  */
-let pendingRateLimitCancelDetail: { resetSec: number; maxWaitSec: number } | null = null;
+type CancelDetail =
+    | { kind: "budget"; resetSec: number; maxWaitSec: number }
+    | {
+        kind: "exhausted";
+        resetSec: number;
+        waitedSec: number;
+        maxWaitSec: number;
+        stopped: "budget" | "rounds";
+        rounds: number;
+        peerHeld?: { window: "hour" | "day" | "month"; limit: number };
+    };
+
+let pendingRateLimitCancelDetail: CancelDetail | null = null;
 
 // ---------------------------------------------------------------------------
 // Rate-limit banner (live wait-and-retry countdown in a keyed widget)
@@ -267,7 +301,7 @@ let rateLimitBannerTimer: ReturnType<typeof setInterval> | null = null;
 /** Hard stop so a banner can never outlive its rate-limit episode. */
 let rateLimitBannerSafetyTimer: ReturnType<typeof setTimeout> | null = null;
 /** ctx that owns the widget — needed to clear it again. */
-let rateLimitBannerCtx: import("@earendil-works/pi-coding-agent").ExtensionCommandContext | null = null;
+let rateLimitBannerCtx: import("@earendil-works/pi-coding-agent").ExtensionContext | null = null;
 /** Live component (TUI mode only); non-TUI modes push plain string lines. */
 let rateLimitBanner: RateLimitBanner | null = null;
 /** True while a widget is installed — guards against clearing one we never set. */
@@ -345,7 +379,7 @@ function rateLimitSecondsLeft(): number {
  * every other UI mode (RPC) gets string lines, which is all `setWidget`
  * transports there.
  */
-function installRateLimitBanner(ctx: import("@earendil-works/pi-coding-agent").ExtensionCommandContext): void {
+function installRateLimitBanner(ctx: import("@earendil-works/pi-coding-agent").ExtensionContext): void {
     const secsLeft = rateLimitSecondsLeft();
     if (ctx.mode === "tui") {
         ctx.ui.setWidget(RATE_LIMIT_WIDGET_KEY, (tui: TUI, theme: import("@earendil-works/pi-coding-agent").Theme) => {
@@ -361,7 +395,7 @@ function installRateLimitBanner(ctx: import("@earendil-works/pi-coding-agent").E
 }
 
 /** One countdown tick: refresh the text, reinstall if pi dropped the widget. */
-function tickRateLimitBanner(ctx: import("@earendil-works/pi-coding-agent").ExtensionCommandContext): void {
+function tickRateLimitBanner(ctx: import("@earendil-works/pi-coding-agent").ExtensionContext): void {
     const secsLeft = rateLimitSecondsLeft();
     if (secsLeft <= 0) {
         // Reset reached — the retry is firing, so pi's plain working row is the
@@ -405,7 +439,7 @@ function tickRateLimitBanner(ctx: import("@earendil-works/pi-coding-agent").Exte
  * double duty — it cancels the banner AND its normal job, the benign failure.
  */
 function installRateLimitCancelKey(
-    ctx: import("@earendil-works/pi-coding-agent").ExtensionCommandContext,
+    ctx: import("@earendil-works/pi-coding-agent").ExtensionContext,
     onCancel: () => void,
 ): void {
     if (ctx.mode !== "tui" || typeof ctx.ui.onTerminalInput !== "function") return;
@@ -476,7 +510,7 @@ function stopRateLimitBanner(): void {
  * interrupt key to it; see `installRateLimitCancelKey`.
  */
 function startRateLimitBanner(
-    ctx: import("@earendil-works/pi-coding-agent").ExtensionCommandContext,
+    ctx: import("@earendil-works/pi-coding-agent").ExtensionContext,
     retryAt: number,
     opts?: { onCancel?: () => void },
 ): void {
@@ -530,7 +564,7 @@ function clearRateLimitWait(): void {
  */
 function isGwdgProviderMessage(
     msg: { provider?: string } | undefined,
-    ctx: import("@earendil-works/pi-coding-agent").ExtensionCommandContext,
+    ctx: import("@earendil-works/pi-coding-agent").ExtensionContext,
 ): boolean {
     const provider = msg?.provider ?? (ctx.model as { provider?: string } | undefined)?.provider;
     return provider === PROVIDER_NAME;
@@ -562,6 +596,29 @@ function looksLikeRateLimit(errorMessage: string | undefined): boolean {
  */
 const DEFAULT_RATE_LIMIT_WAIT_SEC = 60;
 
+/**
+ * How many retries the 429 loop may issue in total once it is working on a window
+ * that this session's own accepted requests did not exhaust (another session or
+ * another consumer of the API key holds it).
+ *
+ * Everywhere else the loop is bounded only by the `maxRateLimitWaitSec` budget, and
+ * that is right for the hint-driven 10 s rounds: they track a window this session
+ * can fill, so every fresh 429 is genuinely new information and measured
+ * convergence was a handful of rounds. A window held elsewhere has no such
+ * argument — nothing this session does frees it, so each extra round spends one
+ * request and one `retry-after` interval to learn what the previous round already
+ * said. Ten attempts is ~1 min at the measured 3–7 s hint: long enough for a peer's
+ * burst to pass, short enough to answer the user instead of occupying the request
+ * for the rest of an hour-long budget.
+ *
+ * Covers the hour window and the day/month ones — a session cannot fill 21600/day
+ * through a 3-per-10 s limiter, so those are peer-held by construction. Counted
+ * over the whole request (`waitsDone`), not per binding window: a request that
+ * already burned rounds on the burst window has less patience left, which is the
+ * intent.
+ */
+const PEER_HELD_WINDOW_MAX_ROUNDS = 10;
+
 /** Debounce so pi's own quick retries don't spam duplicate notifications. */
 const RATE_LIMIT_NOTIFY_DEBOUNCE_MS = 5000;
 let lastRateLimitNotifyAt = 0;
@@ -576,7 +633,7 @@ function estimateResetSeconds(errorMessage: string | undefined): number {
     }
     // 2 & 3. derive from the last-known per-window state
     const windows = getRateLimitState().windows;
-    const order = ["minute", "hour", "day", "month"] as const;
+    const order = ["tenSeconds", "hour", "day", "month"] as const;
     const exhausted: number[] = [];
     const any: number[] = [];
     for (const key of order) {
@@ -592,12 +649,25 @@ function estimateResetSeconds(errorMessage: string | undefined): number {
 }
 
 function formatWait(seconds: number): string {
-    return seconds > 90 ? `~${Math.ceil(seconds / 60)} min` : `${seconds}s`;
+    // Round first: `retry-after` is parsed as a float, so an integer-only display
+    // would render "0.5s" / "9.621s" into the cancel report. A value that is
+    // positive but below a second is a full second, never "0s".
+    const secs = seconds > 0 ? Math.max(1, Math.round(seconds)) : 0;
+    if (secs <= 90) return `${secs}s`;
+    const minutes = Math.ceil(secs / 60);
+    if (minutes < 90) return `~${minutes} min`;
+    const hours = Math.round(secs / 3600);
+    // A day-bound reset arrives here as 86400: "~1440 min" is unreadable.
+    return hours < 48 ? `~${hours} h` : `~${Math.round(secs / 86400)} d`;
 }
 
 /** Local wall-clock `HH:MM` for an absolute timestamp. */
 function formatClockTime(timestamp: number): string {
-    return new Date(timestamp).toTimeString().slice(0, 5);
+    const when = new Date(timestamp);
+    const clock = when.toTimeString().slice(0, 5);
+    // A day-bound reset is up to 24 h out; a bare "at 15:55" then reads as today.
+    const today = new Date().toDateString() === when.toDateString();
+    return today ? clock : `${clock} on ${when.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" })}`;
 }
 
 /**
@@ -623,11 +693,31 @@ const CANCEL_REPORT_MARKER = "GWDG rate limited — quota exceeded";
  * the whole string, so the wording around it is free.
  */
 function buildCancelErrorMessage(
-    detail: { resetSec: number; maxWaitSec: number } | null,
+    detail: CancelDetail | null,
     original: string,
 ): string {
     const lines: string[] = [];
-    if (detail) {
+    if (detail?.kind === "exhausted") {
+        lines.push(detail.stopped === "rounds"
+            ? `${CANCEL_REPORT_MARKER}. Still rate limited after ${detail.rounds} retries `
+                + `(${formatWait(detail.waitedSec)} of waiting), and the next slot is another ${formatWait(detail.resetSec)} away. `
+                + `The window is held elsewhere, so the request was cancelled instead of spending the rest of the `
+                + `${formatWait(detail.maxWaitSec)} budget on a wait this session cannot end.`
+            : `${CANCEL_REPORT_MARKER}. Still rate limited after ${formatWait(detail.waitedSec)} of waiting `
+                + `(budget ${formatWait(detail.maxWaitSec)}), and the next slot is another ${formatWait(detail.resetSec)} away, `
+                + "so the request was cancelled instead of retrying past the budget.");
+        if (detail.peerHeld) {
+            // One sentence per window: the name and the limit are the only parts that
+            // differ, and both matter (21600/day is not fillable by one session).
+            const name = { hour: "hourly", day: "daily", month: "monthly" }[detail.peerHeld.window];
+            const per = { hour: "/h", day: "/day", month: "/month" }[detail.peerHeld.window];
+            lines.push(`The ${name} window (limit ${detail.peerHeld.limit}${per}) is exhausted and this session's own requests did not fill it, so another session or another consumer of the API key holds it — its reset cannot be determined from here, and each round waited only the server's short \`retry-after\` hint. /gwdg-status shows the current quota; raise the budget with /gwdg-settings → maxRateLimitWaitSec (or $PI_GWDG_MAX_RATE_LIMIT_WAIT_SEC).`);
+        }
+        else {
+            lines.push("Another session or another consumer of this API key is most likely holding the rate-limit window. /gwdg-status shows the current quota; raise the budget with /gwdg-settings → maxRateLimitWaitSec (or $PI_GWDG_MAX_RATE_LIMIT_WAIT_SEC).");
+        }
+    }
+    else if (detail?.kind === "budget") {
         const resetAt = formatClockTime(Date.now() + detail.resetSec * 1000);
         lines.push(
             `${CANCEL_REPORT_MARKER}. Quota resets in ${formatWait(detail.resetSec)} (at ${resetAt}), `
@@ -637,7 +727,7 @@ function buildCancelErrorMessage(
         lines.push("Raise the budget with /gwdg-settings → maxRateLimitWaitSec (or $PI_GWDG_MAX_RATE_LIMIT_WAIT_SEC); /gwdg-status shows the current quota.");
     }
     else {
-        lines.push(`${CANCEL_REPORT_MARKER}, and the reset is beyond the configured max wait, so the request was cancelled. See /gwdg-status.`);
+        lines.push(`${CANCEL_REPORT_MARKER}. The reset could not be determined from this session — the hourly window is shared by every consumer of the API key — so the request was cancelled instead of blocking on a wait that may last up to an hour. See /gwdg-status.`);
     }
     if (original) {
         lines.push(`Provider response: ${original}`);
@@ -702,7 +792,54 @@ function abortableDelay(ms: number, signal?: AbortSignal | null): Promise<void> 
     });
 }
 
-export default async function (pi: import("@earendil-works/pi-coding-agent").ExtensionAPI) {
+/** Process-wide claim that one pi-gwdg instance registered (and is still alive). */
+interface ProcessGuard {
+    __gwdgExtensionActive?: boolean;
+}
+
+export default async function (pi: import("@earendil-works/pi-coding-agent").ExtensionAPI): Promise<void> {
+    const processGuard = globalThis as unknown as ProcessGuard;
+    // -----------------------------------------------------------------------
+    // One instance per process
+    // -----------------------------------------------------------------------
+    // `pi -e <dir>` ADDS an extension next to an installed copy of the same
+    // package, so both instances register every handler and each event runs
+    // twice. That is not cosmetic: `recordAcceptedRequest()` then counts two
+    // accepted requests per response, which corrupts the sliding-window
+    // prediction behind the 10 s/hour countdown, and the shared-state file plus
+    // `pi:rate-limits` are published twice per response. Verified on pi 1.5.1
+    // (working tree + installed clone: every handler fired twice; with
+    // `pi -ne -e ./pi-gwdg`: exactly once).
+    //
+    // The module-level rate-limit state is per process anyway, so a second
+    // instance can only double-count, never add information. The guard is
+    // released on session_shutdown so `/reload` can load the extension again.
+    //
+    // The claim is taken BEFORE the first await (so a second load cannot slip
+    // through during initialisation) and released again if registration throws:
+    // pi records a factory error and then discards the extension without firing
+    // `session_shutdown`, so a stuck flag would make every later `/reload` a
+    // silent no-op.
+    if (processGuard.__gwdgExtensionActive) {
+        trace("pi-gwdg: another instance is already active in this process — skipping this one "
+            + "(use `pi -ne -e <path>` to test the working tree instead of adding to an installed copy)");
+        return;
+    }
+    processGuard.__gwdgExtensionActive = true;
+    try {
+        await register(pi, processGuard);
+    }
+    catch (err) {
+        processGuard.__gwdgExtensionActive = false;
+        throw err;
+    }
+}
+
+async function register(
+    pi: import("@earendil-works/pi-coding-agent").ExtensionAPI,
+    processGuard: ProcessGuard,
+): Promise<void> {
+
     // -----------------------------------------------------------------------
     // Event bus emission helper
     // -----------------------------------------------------------------------
@@ -780,7 +917,7 @@ export default async function (pi: import("@earendil-works/pi-coding-agent").Ext
      *   must not claim the reset exceeded the budget
      */
     function triggerRateLimitFeedback(
-        ctx: import("@earendil-works/pi-coding-agent").ExtensionCommandContext,
+        ctx: import("@earendil-works/pi-coding-agent").ExtensionContext,
         resetSec: number,
         opts: { willWait: boolean; maxWaitSec: number; windows?: import("./rate-limits.js").RateLimitWindows; simulated?: boolean; fallback?: boolean },
     ): void {
@@ -826,7 +963,7 @@ export default async function (pi: import("@earendil-works/pi-coding-agent").Ext
                     // which that wording would misdescribe.
                     ctx.ui.notify(opts.fallback
                         ? buildFallbackRateLimitMessage(resetSec, opts.maxWaitSec)
-                        : buildCancelErrorMessage({ resetSec, maxWaitSec: opts.maxWaitSec }, ""), "warning");
+                        : buildCancelErrorMessage({ kind: "budget", resetSec, maxWaitSec: opts.maxWaitSec }, ""), "warning");
                     lastRateLimitNotifyAt = now;
                 }
             }
@@ -850,7 +987,7 @@ export default async function (pi: import("@earendil-works/pi-coding-agent").Ext
      */
     function handleRateLimitError(
         msg: { provider?: string; errorMessage?: string } | undefined,
-        ctx: import("@earendil-works/pi-coding-agent").ExtensionCommandContext,
+        ctx: import("@earendil-works/pi-coding-agent").ExtensionContext,
     ): void {
         const errorMessage = msg?.errorMessage;
         // Our own report, seen again (message_end rewrites the message, then
@@ -960,18 +1097,43 @@ export default async function (pi: import("@earendil-works/pi-coding-agent").Ext
     }
 
     /**
+     * The wrapper THIS instance installed (`null` while it has none). Ownership
+     * token for `restoreFetchInterceptor`: an instance may only unwrap a fetch that
+     * it installed itself, never one that belongs to another instance.
+     */
+    let installedFetchWrapper: typeof fetch | null = null;
+
+    /**
      * Wrap globalThis.fetch to observe 429s from the configured GWDG endpoint.
-     * Idempotent (guarded by a symbol) and defensive: any failure falls through
-     * to the original fetch so a bug here can never break requests.
+     * Idempotent per installed fetch (identity-guarded, see below) and defensive:
+     * any failure falls through to the original fetch so a bug here can never
+     * break requests.
      */
     function installFetchInterceptor(providerBaseUrl: string): void {
-        const g = globalThis as unknown as { fetch?: typeof fetch; __gwdgFetchPatched?: boolean };
+        const g = globalThis as unknown as {
+            fetch?: typeof fetch;
+            __gwdgFetchWrapper?: typeof fetch;
+            __gwdgFetchOriginal?: typeof fetch;
+        };
         if (typeof g.fetch !== "function") {
             debug("installFetchInterceptor: globalThis.fetch unavailable — skipping");
             return;
         }
-        if (g.__gwdgFetchPatched) {
-            debug("installFetchInterceptor: already patched — skipping");
+        // Identity check, not a boolean: pi re-installs its own fetch through
+        // configureHttpDispatcher() → undici.install(), which runs at least once
+        // AFTER extensions load (applyRuntimeSettings) and again whenever the HTTP
+        // timeout setting changes. Its guard leaves our wrapper in place today, but
+        // if it ever replaces it, a stale boolean would make us believe we are
+        // still watching — and every 429 would go unhandled. Re-chaining is safe:
+        // the new wrapper wraps whatever fetch is current.
+        //
+        // What identity cannot tell apart is our own live wrapper from one left
+        // behind by a PREVIOUS module evaluation (pi re-evaluates extensions on
+        // `/reload`, see restoreFetchInterceptor). That case is handled on the way
+        // out, not here: session_shutdown unwraps our own wrapper, so the next
+        // instance finds a clean fetch to wrap with its own state.
+        if (g.__gwdgFetchWrapper === g.fetch) {
+            trace("installFetchInterceptor: already wrapping the current fetch — skipping");
             return;
         }
         // Host to match against request URLs (e.g. "localhost:8787" or
@@ -984,6 +1146,8 @@ export default async function (pi: import("@earendil-works/pi-coding-agent").Ext
             providerHost = providerBaseUrl;
         }
         const originalFetch = g.fetch.bind(globalThis);
+        // Remembered so `restoreFetchInterceptor` can undo exactly this wrap.
+        g.__gwdgFetchOriginal = g.fetch;
 
         const urlOf = (input: unknown): string => {
             if (typeof input === "string") return input;
@@ -1007,28 +1171,112 @@ export default async function (pi: import("@earendil-works/pi-coding-agent").Ext
                 // Loop so repeated 429s are each handled with a fresh abortable
                 // wait. The wait itself is done HERE (not delegated to the SDK via
                 // Retry-After) so ESC interrupts it immediately — see below.
+                // `waitedSec` bounds the loop (the maxRateLimitWaitSec budget is
+                // per request, not per round); otherwise a window held by another
+                // consumer of the key can be re-hit forever. `waitsDone` is only
+                // diagnostic (the trace line).
+                let waitsDone = 0;
+                let waitedSec = 0;
                 while (res.status === 429) {
                     const url = urlOf(input);
                     if (!(providerHost && url.includes(providerHost))) break;
                     trace("fetch interceptor: 429 from %s", url);
-                    const windows = extractRateLimitsFromHeaders(res.headers);
-                    const ra = extractRetryAfter(res.headers);
+                    // Consume and rebuild the body once: it names the window that
+                    // actually binds, which retry-after does not (an hour-bound 429
+                    // says "hourly request limit reached (900 of 900). Retry after
+                    // 7 seconds."). Rebuilding keeps the response usable for
+                    // whoever receives it if we end up not handling it here.
+                    const respHeaders = new Headers(res.headers);
+                    let bodyText = "";
+                    try {
+                        bodyText = await res.text();
+                    }
+                    catch (err) {
+                        // A body that fails mid-read is unusable either way; keep the
+                        // header-driven handling and say so.
+                        trace("fetch interceptor: could not read the 429 body (%s) — headers only",
+                            err instanceof Error ? err.message : String(err));
+                    }
+                    // `text()` returned the DECODED string, so the framing headers of
+                    // the original response no longer describe this body.
+                    respHeaders.delete("content-encoding");
+                    respHeaders.delete("content-length");
+                    respHeaders.delete("transfer-encoding");
+                    res = new Response(bodyText, { status: res.status, statusText: res.statusText, headers: respHeaders });
+                    const windows = extractRateLimitsFromHeaders(respHeaders);
+                    const binding = parseBindingWindow(bodyText);
+                    const ra = extractRetryAfter(respHeaders);
                     // True provider reset (uncapped) — used both for the
                     // notification and to decide whether to wait. Prefer an
                     // explicit Retry-After/reset header, else the smallest
                     // exhausted window, else a conservative default.
                     let resetSec = ra?.retryAfter ?? 0;
+                    // Set when the 429 named a window that this session's own
+                    // accepted requests do not fill: the hint is then the only bound,
+                    // the loop is bounded by the budget + the peer-held round cap, and
+                    // the report must say so (see CancelDetail.peerHeld).
+                    let peerHeld: { window: "hour" | "day" | "month"; limit: number } | null = null;
+                    if (binding === "hour" || binding === "day") {
+                        // Hour and day are sliding windows over accepted requests, so
+                        // only this session's own slot timing says anything — and only
+                        // when its own requests are what filled the window
+                        // (own count >= limit). Below the limit a local slot is free,
+                        // meaning another consumer of the key holds the exhausted
+                        // quota: no local number describes that wait, so the loop keeps
+                        // the hint (an extra round costs one 429 and no hour/day quota
+                        // — see the budget check below).
+                        //
+                        // The header reset is NOT used as the wait for either window:
+                        // its hour form is a wall-clock formula 1–2 h ahead and its day
+                        // form always lies hours away, while the server's hint is small
+                        // for every window (7 s measured on an hour-bound 429). A day
+                        // window cannot be filled by one session through a 3-per-10 s
+                        // limiter, so a day-bound 429 is peer-held by construction; the
+                        // predictor is still asked, because a plan with a limit small
+                        // enough to reach would give a real local countdown.
+                        const windowMs = binding === "hour" ? 3_600_000 : 86_400_000;
+                        const limit = windows[binding]?.limit ?? 0;
+                        const ownSlot = slidingWindowResetSec(windowMs, limit);
+                        if (ownSlot > 0)
+                            resetSec = Math.max(resetSec, ownSlot);
+                        else
+                            peerHeld = { window: binding, limit };
+                    }
+                    else if (binding === "month") {
+                        // Legacy-optional and unmeasured since 2026-11-10: no session
+                        // can fill 348000/month either, and a month has no fixed length
+                        // to predict with, so treat it as peer-held without asking the
+                        // predictor (the hint stays the wait; the fallback scan below
+                        // covers a month-bound 429 that carries no month header).
+                        if (windows.month)
+                            peerHeld = { window: "month", limit: windows.month.limit };
+                    }
+                    else if (binding === "tenSeconds") {
+                        // Retry as early as the server allows: `retry-after` is its
+                        // own statement of the next admitted slot, and waiting past
+                        // it only delays the turn. Honouring it exactly can draw a
+                        // fresh 429 (measured 2026-11-10: 1 s, 3 s, 3 s in a row
+                        // while the window stayed full), which costs one request and
+                        // no hour/day quota — preferred over padding the wait.
+                        // Only when the hint is missing do we fall back to this
+                        // session's sliding slot; the window's reset header is a
+                        // wall-clock formula (10–20 s ahead) and would over-wait.
+                        if (!(resetSec > 0)) resetSec = slidingWindowResetSec(10_000, windows.tenSeconds?.limit ?? 0);
+                    }
                     if (!(resetSec > 0)) {
                         const resets: number[] = [];
-                        for (const w of [windows.minute, windows.hour, windows.day, windows.month]) {
+                        for (const w of [windows.tenSeconds, windows.hour, windows.day, windows.month]) {
                             if (w && w.remaining <= 0 && w.reset > 0) resets.push(w.reset);
                         }
                         resetSec = resets.length ? Math.min(...resets) : DEFAULT_RATE_LIMIT_WAIT_SEC;
                     }
 
                     // Tell peer sessions before deciding what to do ourselves:
-                    // they should hold off whether we wait or cancel.
-                    if (isSharedRateLimitStateEnabled()) {
+                    // they should hold off whether we wait or cancel. Not on the
+                    // peer-held hour path: there we know the quota is gone but not
+                    // when it returns, and the file carries ONE timestamp — a short
+                    // hint would ERASE a peer's still-valid hold-off.
+                    if (!peerHeld && isSharedRateLimitStateEnabled()) {
                         publishSharedRateLimitState({
                             resetTimestamp: Date.now() + resetSec * 1000,
                             windows,
@@ -1036,8 +1284,18 @@ export default async function (pi: import("@earendil-works/pi-coding-agent").Ext
                     }
 
                     const maxWaitSec = getMaxRateLimitWaitSec();
-                    // Wait only if the reset is within the configured budget.
-                    const willWait = resetSec > 0 && resetSec <= maxWaitSec;
+                    // Wait only if the reset is within the configured budget ...
+                    const withinBudget = resetSec > 0 && resetSec <= maxWaitSec;
+                    // ... and the budget is a budget for the REQUEST, not per round:
+                    // without this, a window held by another consumer of the key
+                    // turns into unbounded waiting at ~resetSec per round, even
+                    // though every round costs no hour/day quota.
+                    const overBudget = waitedSec + resetSec > maxWaitSec;
+                    // A peer-held hour window has a second reason to stop: its rounds
+                    // cannot change the outcome (see PEER_HELD_WINDOW_MAX_ROUNDS).
+                    const peerHeldRoundsDone = peerHeld !== null && waitsDone >= PEER_HELD_WINDOW_MAX_ROUNDS;
+                    const exhausted = withinBudget && (overBudget || peerHeldRoundsDone);
+                    const willWait = withinBudget && !exhausted;
 
                     // Recorded BEFORE the feedback fires: on the cancel path the
                     // errored assistant message (whose text `message_end` rewrites
@@ -1045,7 +1303,19 @@ export default async function (pi: import("@earendil-works/pi-coding-agent").Ext
                     // feedback must know not to also notify. It also suppresses
                     // pi's agent-session auto-retry — see the message_end handler.
                     pendingRateLimitCancel = !willWait;
-                    pendingRateLimitCancelDetail = willWait ? null : { resetSec, maxWaitSec };
+                    pendingRateLimitCancelDetail = willWait
+                        ? null
+                        : exhausted
+                            ? {
+                                kind: "exhausted",
+                                resetSec,
+                                waitedSec,
+                                maxWaitSec,
+                                stopped: overBudget ? "budget" : "rounds",
+                                rounds: waitsDone,
+                                ...(peerHeld ? { peerHeld } : {}),
+                            }
+                            : { kind: "budget", resetSec, maxWaitSec };
 
                     const ctx = feedbackCtx;
                     if (ctx) {
@@ -1058,16 +1328,26 @@ export default async function (pi: import("@earendil-works/pi-coding-agent").Ext
 
                     if (!willWait) {
                         // Cancel path: fail immediately instead of blocking on a
-                        // far-off reset. `x-should-retry:false` stops the SDK's own
-                        // retry.
-                        trace("fetch interceptor: cancelling — reset %ds exceeds max wait %ds", resetSec, maxWaitSec);
-                        debug("fetch interceptor: reset %ds > max wait %ds — cancelling", resetSec, maxWaitSec);
+                        // far-off reset (or looping on a window someone else holds).
+                        // `x-should-retry:false` stops pi-ai's retryProviderRequest
+                        // (mirrors the SDK header convention).
+                        if (exhausted) {
+                            trace("fetch interceptor: giving up after %d wait(s), %ds waited (reset %ds, budget %ds, stopped by %s%s)",
+                                waitsDone, waitedSec, resetSec, maxWaitSec,
+                                overBudget ? "the budget" : "the peer-held round cap",
+                                peerHeld ? `, peer-held ${peerHeld.window} window` : "");
+                            debug("fetch interceptor: still 429 after %d wait(s) — cancelling", waitsDone);
+                        }
+                        else {
+                            trace("fetch interceptor: cancelling — reset %ds exceeds max wait %ds", resetSec, maxWaitSec);
+                            debug("fetch interceptor: reset %ds > max wait %ds — cancelling", resetSec, maxWaitSec);
+                        }
                         const headers = new Headers(res.headers);
                         headers.delete("retry-after-ms");
                         headers.delete("retry-after");
                         headers.set("x-should-retry", "false");
-                        const body = await res.text();
-                        return new Response(body, {
+                        // `bodyText` is the body of this very response, already read.
+                        return new Response(bodyText, {
                             status: res.status,
                             statusText: res.statusText,
                             headers,
@@ -1079,9 +1359,11 @@ export default async function (pi: import("@earendil-works/pi-coding-agent").Ext
                     // (via Retry-After) makes ESC laggy — the SDK's inter-retry
                     // sleep is not abortable, so a cancel is only observed after
                     // the full wait elapses. Doing it here means ESC aborts now.
-                    trace("fetch interceptor: waiting — %ds (max wait %ds), abortable", resetSec, maxWaitSec);
+                    trace("fetch interceptor: waiting — %ds (max wait %ds), abortable%s", resetSec, maxWaitSec,
+                        peerHeld ? ` [${peerHeld.window} window held by another consumer]` : "");
                     debug("fetch interceptor: waiting %ds for reset (abortable)", resetSec);
                     // Drain the discarded 429 body so the connection is freed.
+                    // (`res` is our rebuilt copy; the original was consumed above.)
                     await res.text().catch(() => {});
                     try {
                         await abortableDelay(resetSec * 1000, init?.signal as AbortSignal | undefined);
@@ -1095,6 +1377,8 @@ export default async function (pi: import("@earendil-works/pi-coding-agent").Ext
                     // Reset reached: drop the banner (pi's plain working row is the
                     // truthful display again) and retry the request ourselves.
                     stopRateLimitBanner();
+                    waitsDone += 1;
+                    waitedSec += resetSec;
                     res = await originalFetch(input as any, init as any);
                     // Loop: a fresh 429 gets a fresh decision + wait.
                 }
@@ -1108,9 +1392,52 @@ export default async function (pi: import("@earendil-works/pi-coding-agent").Ext
             return res;
         } as typeof fetch;
 
-        g.__gwdgFetchPatched = true;
+        g.__gwdgFetchWrapper = g.fetch;
+        installedFetchWrapper = g.fetch;
         debug("installFetchInterceptor: wrapped globalThis.fetch (host=%s)", providerHost);
         trace("installFetchInterceptor: wrapped globalThis.fetch (host=%s)", providerHost);
+    }
+
+    /**
+     * Undo our own wrap, so a `/reload` re-installs with FRESH state.
+     *
+     * pi re-evaluates extension modules on `/reload` (jiti with `moduleCache: false`,
+     * after `clearExtensionCache()`), so the new instance gets new module state while
+     * `globalThis.fetch` still points at the OLD instance's wrapper. Leaving it there
+     * would split the interceptor from the handlers, in ways that are invisible until
+     * a 429 happens:
+     *   - `pendingRateLimitCancel` would be set in the dead module and read in the
+     *     new one, so a cancelled 429 gets neither its report nor pi-retry
+     *     suppression (the backoff loop returns);
+     *   - the banner would be written through a `feedbackCtx` from before the reload
+     *     (pi resets extension UI before reloading);
+     *   - `acceptedRequests` would stop growing, so every hour-bound 429 would look
+     *     peer-held and the local countdown would never appear.
+     * Restoring the pre-wrap fetch lets the next `installFetchInterceptor` (at
+     * registration / `session_start`) wrap with the live module's state.
+     *
+     * Only OUR wrapper is undone: if pi replaced `globalThis.fetch` after we wrapped
+     * it, the current fetch is not ours and is left alone. A request still in flight
+     * holds its own reference to the old wrapper, so nothing is interrupted.
+     */
+    function restoreFetchInterceptor(): void {
+        const g = globalThis as unknown as {
+            fetch?: typeof fetch;
+            __gwdgFetchWrapper?: typeof fetch;
+            __gwdgFetchOriginal?: typeof fetch;
+        };
+        const mine = installedFetchWrapper;
+        installedFetchWrapper = null;
+        if (!mine) return;
+        if (g.fetch === mine && g.__gwdgFetchWrapper === mine) {
+            g.fetch = g.__gwdgFetchOriginal ?? mine;
+            trace("restoreFetchInterceptor: unwrapped globalThis.fetch (module is being unloaded)");
+        }
+        else {
+            trace("restoreFetchInterceptor: globalThis.fetch is no longer ours — leaving it alone");
+        }
+        delete g.__gwdgFetchWrapper;
+        delete g.__gwdgFetchOriginal;
     }
 
     // Load config from files (global + project, env overrides)
@@ -1165,20 +1492,21 @@ export default async function (pi: import("@earendil-works/pi-coding-agent").Ext
     }
     // -----------------------------------------------------------------------
     // Global fetch wrapper — the only layer that observes in-flight 429s.
-    // The OpenAI SDK retries 429s internally (honouring Retry-After) within a
-    // single request, so no pi event ever sees them. We wrap globalThis.fetch
-    // (which pi points at undici, and which the SDK uses since the client is
-    // built with no custom fetch), inspect responses, and drive the rate-limit
-    // feedback on a 429 from our endpoint — returning the response untouched so
-    // the SDK's own retry proceeds. globalThis is realm-wide, so this sidesteps
-    // the module-duplication problem that broke the old OpenAI.prototype patch.
+    // pi-ai calls the OpenAI SDK with `maxRetries: 0` and does the retrying in
+    // `retryProviderRequest`, so a 429 still throws before any pi event sees it.
+    // We wrap globalThis.fetch (which pi points at undici, and which the SDK
+    // uses since the client is built with no custom fetch) to see those 429s and
+    // to take over both halves of the decision: wait in-process and retry, or
+    // cancel with `x-should-retry: false`. globalThis is realm-wide, so this
+    // sidesteps the module-duplication problem that broke the old
+    // OpenAI.prototype patch.
     // -----------------------------------------------------------------------
     installFetchInterceptor(baseUrl);
 
     // -----------------------------------------------------------------------
     // Event wiring
     // -----------------------------------------------------------------------
-    pi.on("after_provider_response", (event: import("@earendil-works/pi-coding-agent").AfterProviderResponseEvent, ctx: import("@earendil-works/pi-coding-agent").ExtensionCommandContext) => {
+    pi.on("after_provider_response", (event: import("@earendil-works/pi-coding-agent").AfterProviderResponseEvent, ctx: import("@earendil-works/pi-coding-agent").ExtensionContext) => {
         feedbackCtx = ctx;
         setDebugCtx(ctx);
         trace("after_provider_response: status=%s hasHeaders=%s", event.status, "headers" in event);
@@ -1196,10 +1524,9 @@ export default async function (pi: import("@earendil-works/pi-coding-agent").Ext
             trace("after_provider_response: provider=%s is not %s — ignoring", responseProvider, PROVIDER_NAME);
             return;
         }
-        if (event.status === undefined)
-            return;
-        if (!("headers" in event))
-            return;
+        // pi 1.5.1 declares `status: number` and `headers: Record<string, string>`
+        // as required on this event, so there is nothing to defend against here;
+        // the trace above still records the shape we actually received.
         const headers = event.headers;
         // Extract per-window limits
         const windows = extractRateLimitsFromHeaders(headers);
@@ -1220,14 +1547,27 @@ export default async function (pi: import("@earendil-works/pi-coding-agent").Ext
         if (isRateLimitEmitEnabled()) {
             emitRateLimitEvents(event.status, windows);
         }
-        // Update status with remaining quota (all windows)
+        // The sub-day reset headers are wall-clock formulas, not countdowns (see
+        // rate-limits.ts), so the sub-day ⏱ is computed from this session's own
+        // accepted requests: the limiters are sliding windows over accepted
+        // requests. Both ⏱ appear only while the window is both exhausted AND
+        // filled by this session (count >= limit) — the only case where a local
+        // number means anything; the day/month ⏱ comes from the header (an exact
+        // calendar delta — a display convenience, not the moment a day slot frees).
+        if (event.status < 400)
+            recordAcceptedRequest();
+        // Update status with remaining quota
         if (!config.hideFooter) {
             const w = windows;
             const parts = [];
-            if (w.minute)
-                parts.push(`m ${w.minute.remaining}/${w.minute.limit}  ⏱${formatWindowReset("minute", w.minute.reset)}`);
+            const slidingCount = (label: string, windowMs: number, key: "tenSeconds" | "hour", win: { remaining: number; limit: number }) => {
+                const secs = win.remaining <= 0 ? slidingWindowResetSec(windowMs, win.limit) : 0;
+                return `${label} ${win.remaining}/${win.limit}` + (secs > 0 ? `  ⏱${formatWindowReset(key, secs)}` : "");
+            };
+            if (w.tenSeconds)
+                parts.push(slidingCount("10s", 10_000, "tenSeconds", w.tenSeconds));
             if (w.hour)
-                parts.push(`h ${w.hour.remaining}/${w.hour.limit}  ⏱${formatWindowReset("hour", w.hour.reset)}`);
+                parts.push(slidingCount("h", 3_600_000, "hour", w.hour));
             if (w.day)
                 parts.push(`d ${w.day.remaining}/${w.day.limit}  ⏱${formatWindowReset("day", w.day.reset)}`);
             if (w.month)
@@ -1280,22 +1620,25 @@ export default async function (pi: import("@earendil-works/pi-coding-agent").Ext
     // (`buildCancelErrorMessage`): the live banner only exists while we wait, and
     // a transcript entry cannot tick down, so the explanation — reset time, wait
     // budget, how to change it — belongs in the error the turn ends with.
-    pi.on("message_end", (event: import("@earendil-works/pi-coding-agent").MessageEndEvent, ctx: import("@earendil-works/pi-coding-agent").ExtensionCommandContext) => {
+    pi.on("message_end", (event: import("@earendil-works/pi-coding-agent").MessageEndEvent, ctx: import("@earendil-works/pi-coding-agent").ExtensionContext) => {
         setDebugCtx(ctx);
         feedbackCtx = ctx;
         const msg = event.message;
+        // Narrow to assistant first: only AssistantMessage carries stopReason /
+        // errorMessage (AgentMessage is a union with user/toolResult/system).
+        const assistant = msg?.role === "assistant" ? msg : undefined;
         // Full trace of every message_end (file only, PI_GWDG_TRACE=1) so we
         // can see the exact role/stopReason/errorMessage the extension is given
         // on a 429 — without spamming the TUI.
         trace("message_end: role=%s stopReason=%s errorMessage=%s",
-            msg?.role, msg?.stopReason,
-            msg?.errorMessage ? JSON.stringify(msg.errorMessage.slice(0, 300)) : "(none)");
+            msg?.role, assistant?.stopReason,
+            assistant?.errorMessage ? JSON.stringify(assistant.errorMessage.slice(0, 300)) : "(none)");
         // A finalized assistant turn means no request is in flight, so any banner
         // still up is stale. Widgets persist until cleared (unlike the working
         // row, which disappears on its own), so clear it defensively here.
-        if (msg?.role === "assistant") stopRateLimitBanner();
-        if (!msg || msg.role !== "assistant" || msg.stopReason !== "error") return;
-        handleRateLimitError(msg, ctx);
+        if (assistant) stopRateLimitBanner();
+        if (!assistant || assistant.stopReason !== "error") return;
+        handleRateLimitError(assistant, ctx);
 
         // Cancel path only: rewrite the errorMessage so pi does not auto-retry.
         // Scope strictly to GWDG (message provider, or the active model's when the
@@ -1304,8 +1647,8 @@ export default async function (pi: import("@earendil-works/pi-coding-agent").Ext
         // errored turn finishing between our cancel and its own message_end must
         // not swallow the rewrite the GWDG turn is waiting for.
         if (!pendingRateLimitCancel) return;
-        if (!isGwdgProviderMessage(msg, ctx)) return;
-        const original = msg.errorMessage ?? "";
+        if (!isGwdgProviderMessage(assistant, ctx)) return;
+        const original = assistant.errorMessage ?? "";
         // The flag can go stale — a cancelled request that ends as "aborted"
         // returns above without consuming it. Only a message pi would classify as
         // a retryable rate-limit error needs the rewrite, so an unrelated GWDG
@@ -1320,12 +1663,12 @@ export default async function (pi: import("@earendil-works/pi-coding-agent").Ext
         debug("suppressing pi auto-retry for cancelled GWDG 429");
         return { message: { ...msg, errorMessage: rewritten } };
     });
-    pi.on("agent_end", (event: import("@earendil-works/pi-coding-agent").AgentEndEvent, ctx: import("@earendil-works/pi-coding-agent").ExtensionCommandContext) => {
+    pi.on("agent_end", (event: import("@earendil-works/pi-coding-agent").AgentEndEvent, ctx: import("@earendil-works/pi-coding-agent").ExtensionContext) => {
         setDebugCtx(ctx);
         feedbackCtx = ctx;
         const messages = Array.isArray(event.messages) ? event.messages : [];
         trace("agent_end: %d message(s): %s", messages.length,
-            messages.map((m) => `${m?.role}:${m?.stopReason ?? "-"}`).join(", ") || "(empty)");
+            messages.map((m) => `${m?.role}:${m?.role === "assistant" ? m.stopReason : "-"}`).join(", ") || "(empty)");
         // The run is over — no wait can still be pending, so drop a stale banner
         // (belt-and-braces for paths where message_end did not fire).
         stopRateLimitBanner();
@@ -1344,9 +1687,26 @@ export default async function (pi: import("@earendil-works/pi-coding-agent").Ext
                 break;
             }
         }
+        // A cancel flag that survived the whole turn was never consumed: the
+        // cancelled request ended as "aborted" (e.g. ESC during the wait), or its
+        // errorMessage did not look like a rate limit. Dropping it here keeps a
+        // stale detail from relabelling — and suppressing the retry of — a later,
+        // unrelated GWDG rate-limit error.
+        if (pendingRateLimitCancel) {
+            trace("agent_end: cancel flag was never consumed — clearing stale cancel state");
+            pendingRateLimitCancel = false;
+            pendingRateLimitCancelDetail = null;
+        }
     });
-    pi.on("session_shutdown", (_event: import("@earendil-works/pi-coding-agent").SessionShutdownEvent, ctx: import("@earendil-works/pi-coding-agent").ExtensionCommandContext) => {
+    pi.on("session_shutdown", (_event: import("@earendil-works/pi-coding-agent").SessionShutdownEvent, ctx: import("@earendil-works/pi-coding-agent").ExtensionContext) => {
         clearDebugCtx();
+        // Release the process-wide instance guard so a `/reload` (or any session
+        // replacement that reloads extensions) can register again ...
+        processGuard.__gwdgExtensionActive = false;
+        // ... and unwrap our fetch, because that new instance is a NEW module with
+        // new state: leaving the old wrapper installed would hand it an interceptor
+        // whose cancel flag, UI ctx and request history belong to the dead module.
+        restoreFetchInterceptor();
         // Cancel any pending footer auto-clear
         if (footerClearTimer) {
             clearTimeout(footerClearTimer);
@@ -1437,18 +1797,27 @@ export default async function (pi: import("@earendil-works/pi-coding-agent").Ext
             // Rate limits
             const w = rl.windows;
             lines.push("├─ Rate limits:");
-            if (w.minute) {
-                lines.push(`│  ├─ Minute: ${w.minute.remaining}/${w.minute.limit} remaining`);
+            if (w.tenSeconds) {
+                lines.push(`│  ├─ 10s:    ${w.tenSeconds.remaining}/${w.tenSeconds.limit} remaining`);
             }
             if (w.hour) {
                 lines.push(`│  ├─ Hour:   ${w.hour.remaining}/${w.hour.limit} remaining`);
             }
             if (w.day) {
-                lines.push(`│  └─ Day:    ${w.day.remaining}/${w.day.limit} remaining`);
+                lines.push(`│  ├─ Day:    ${w.day.remaining}/${w.day.limit} remaining (resets in ${formatWindowReset("day", w.day.reset)} — header is an exact delta)`);
             }
-            if (!w.minute && !w.hour && !w.day) {
-                lines.push("│  └─ (no rate limit data yet — make a request first)");
+            if (w.month) {
+                lines.push(`│  ├─ Month:  ${w.month.remaining}/${w.month.limit} remaining (resets in ${formatWindowReset("month", w.month.reset)} — header is an exact delta)`);
             }
+            if (!w.tenSeconds && !w.hour && !w.day) {
+                lines.push("│  ├─ (no rate limit data yet — make a request first)");
+            }
+            // Context for the numbers above: counts come from headers, the sub-day
+            // reset headers are wall-clock formulas, day/month are calendar deltas,
+            // and 429s are free. The day counter ages out too, so a day-bound 429
+            // waits on `retry-after`, not on that delta.
+            lines.push("│  ├─ 10s/hour reset headers are wall-clock formulas; day/month are calendar deltas");
+            lines.push("│  ├─ Hour and day counters age out (sliding); a 429 consumes no hour/day/month quota");
             lines.push(`└─ Rate limited? ${rl.retryAfter ? `Yes (resets in ${Math.ceil((rl.retryAfter.resetTimestamp - Date.now()) / 1000)}s)` : "No"}`);
             ctx.ui.notify(lines.join("\n"), "info");
         },
@@ -2416,6 +2785,9 @@ export default async function (pi: import("@earendil-works/pi-coding-agent").Ext
         // Capture a UI ctx early so the fetch interceptor can render feedback
         // even for a 429 on the very first request of the session.
         feedbackCtx = ctx;
+        // pi configures its HTTP dispatcher (and re-installs global fetch) around
+        // session startup; make sure the wrapper is the one currently installed.
+        installFetchInterceptor(baseUrl);
         ctx.ui.addAutocompleteProvider((current) => ({
             async getSuggestions(lines, cursorLine, cursorCol, options) {
                 const line = lines[cursorLine] || "";

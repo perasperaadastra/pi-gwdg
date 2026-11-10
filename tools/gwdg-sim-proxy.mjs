@@ -8,14 +8,16 @@
  * - Transparently forwards every request (including streaming SSE chat
  *   completions and the Authorization header) to the real GWDG endpoint.
  * - Rewrites the rate-limit headers on *successful* responses so the numbers
- *   look scarier than reality: `x-ratelimit-limit-*` and `x-ratelimit-remaining-*`
- *   (and the bare `ratelimit-limit` / `ratelimit-remaining`) are divided by
- *   RATELIMIT_DIVISOR (default 2 = "cut in half").
+ *   look scarier than reality: `x-ratelimit-limit-requests-*` and
+ *   `x-ratelimit-remaining-requests-*` are divided by RATELIMIT_DIVISOR
+ *   (default 2 = "cut in half").
  * - Injects synthetic HTTP 429 responses on demand, shaped like a real GWDG
- *   rate-limit error (status 429, `retry-after` / `ratelimit-reset` headers,
- *   `x-ratelimit-remaining-*: 0`, and a JSON body containing `retry_after`).
- *   The body carries the reset value so the extension's `estimateResetSeconds`
- *   can parse an exact countdown even though the SDK hides the headers.
+ *   rate-limit error (status 429, `retry-after` and `x-should-retry: true`
+ *   headers, `x-ratelimit-*-requests-*` window headers with remaining 0, and
+ *   the live error body). The body names the binding window
+ *   (`user <window> request limit reached (L of L)`) because that string — not
+ *   `retry-after` — is what the extension's `parseBindingWindow` uses to decide
+ *   whether to wait or cancel; SIM_WINDOW picks which window it names.
  *
  * 429 injection modes (env SIM_MODE):
  *   off      (default) — pure relay, only header halving. Trigger 429s manually
@@ -42,11 +44,17 @@
  *   SIM_EVERY          (everyN mode, default 3)
  *   SIM_LIMIT          (bucket mode, default 3)
  *   SIM_RESET_SEC      (429 retry-after / reset seconds, default 30)
+ *   SIM_WINDOW         10s | hour | day (window named in the 429 body, default 10s)
  *
  * Point pi at it by adding to `.pi/gwdg.json` in your project:
  *   { "baseUrl": "http://localhost:8787/v1" }
  * (then restart pi, or /gwdg-refresh). Your real GWDG_API_KEY is forwarded
  * upstream unchanged.
+ *
+ * Test it with the extension loaded from the working tree, not from the
+ * installed package — `pi -e <dir>` adds a SECOND instance next to an installed
+ * pi-gwdg and every handler then runs twice:
+ *   pi -ne -e ./pi-gwdg -p "say ok"      # -ne drops discovered packages
  */
 import http from "node:http";
 import https from "node:https";
@@ -60,6 +68,16 @@ const SIM_EVERY = Math.max(1, Number(process.env.SIM_EVERY ?? 3));
 const SIM_LIMIT = Math.max(0, Number(process.env.SIM_LIMIT ?? 3));
 const SIM_FIRST = Math.max(1, Number(process.env.SIM_FIRST ?? 1));
 const SIM_RESET_SEC = Math.max(1, Number(process.env.SIM_RESET_SEC ?? 30));
+// Which window the synthetic 429 body names. The live bodies read
+// "user 10s request limit reached (3 of 3). Retry after N seconds." for the
+// 10s window and "user hourly request limit reached (900 of 900)..." for the
+// hour window; day/month are unmeasured and reuse the hourly wording pattern.
+const SIM_WINDOW = (() => {
+  const raw = (process.env.SIM_WINDOW ?? "10s").toLowerCase();
+  return ["10s", "hour", "day"].includes(raw) ? raw : "10s";
+})();
+const WINDOW_LABEL = { "10s": "10s", hour: "hourly", day: "daily" };
+const WINDOW_LIMIT = { "10s": 3, hour: 900, day: 21600 };
 
 // --- Simulation state -------------------------------------------------------
 let requestCount = 0;          // counts chat/completions requests
@@ -127,36 +145,60 @@ function shouldInject429(reqUrl) {
 
 /** Write a synthetic 429 that mimics a real GWDG rate-limit response. */
 function send429(res, resetSec) {
+  // Verbatim live shape (2026-11-10): the "user <window> request limit
+  // reached (L of L)" phrasing is the only dependable statement about which
+  // window bound, so it must match what the server sends.
+  const limit = WINDOW_LIMIT[SIM_WINDOW];
   const body = JSON.stringify({
     error: {
-      message: `Rate limit exceeded. Please retry after ${resetSec} seconds.`,
+      message:
+        `Rate limit exceeded: user ${WINDOW_LABEL[SIM_WINDOW]} request limit reached ` +
+        `(${limit} of ${limit}). Retry after ${resetSec} seconds.`,
       type: "rate_limit_exceeded",
+      param: null,
       code: "rate_limit_exceeded",
-      // Embedded so the extension can parse an exact countdown from the body,
-      // since the SDK hides response headers on the throw path.
-      retry_after: resetSec,
     },
   });
+  const nowSec = Math.floor(Date.now() / 1000);
+  // Reset headers as the live API computes them: 10s = seconds to the next 10 s
+  // wall boundary + 10; hour = seconds to the next calendar hour + 3600 (its
+  // target is the boundary AFTER the next one); day = exact delta to 23:00Z
+  // (server-local midnight). The extension ignores the sub-day values on purpose,
+  // so this is about feeding it the right shape, not the right wait.
+  const reset10s = 10 + (10 - (nowSec % 10));
+  const resetHour = 3600 + (3600 - (nowSec % 3600));
+  const resetDay = ((23 * 3600 - (nowSec % 86400) + 86400) % 86400) || 86400;
+  // The window the body names is the one that actually bound, so it is the
+  // exhausted one; the others are not (the live 429 keeps reporting the full
+  // header set, with remaining 0 only for the binding window).
+  const remainingFor = (window) => (window === SIM_WINDOW ? 0 : WINDOW_LIMIT[window] - 2);
   const headers = {
     "content-type": "application/json",
-    "ratelimit-reset": String(resetSec),
-    "ratelimit-limit": "30",
-    "ratelimit-remaining": "0",
-    // Full per-window headers (limit + remaining) so the extension can build
-    // proper RateLimitWindows, matching a real GWDG 429.
-    "x-ratelimit-limit-minute": "30",
-    "x-ratelimit-remaining-minute": "0",
-    "x-ratelimit-reset-minute": String(resetSec),
-    "x-ratelimit-limit-hour": "450",
-    "x-ratelimit-remaining-hour": "0",
-    "x-ratelimit-limit-day": "10800",
-    "x-ratelimit-remaining-day": "120",
+    // Live scheme (verified 2026-11-10): per-window headers carry a `-requests`
+    // infix and the shortest window is 10s — there is no minute window, and the
+    // month window is gone entirely. The footer computes sub-day resets
+    // client-side and ignores the reset values below.
+    "x-ratelimit-limit-requests-10s": String(WINDOW_LIMIT["10s"]),
+    "x-ratelimit-remaining-requests-10s": String(remainingFor("10s")),
+    "x-ratelimit-reset-requests-10s": String(reset10s),
+    "x-ratelimit-limit-requests-hour": String(WINDOW_LIMIT.hour),
+    "x-ratelimit-remaining-requests-hour": String(remainingFor("hour")),
+    "x-ratelimit-reset-requests-hour": String(resetHour),
+    "x-ratelimit-limit-requests-day": String(WINDOW_LIMIT.day),
+    "x-ratelimit-remaining-requests-day": String(remainingFor("day")),
+    "x-ratelimit-reset-requests-day": String(resetDay),
+    // No month window: the live API stopped sending one (2026-11-10, absent on
+    // both 200s and 429s). The extension keeps the field as legacy-optional.
+    "x-ratelimit-scope": "user",
+    // The live API sends `x-should-retry: true` on 429s; the extension's cancel
+    // path overwrites it with false, the wait path re-fetches in-process.
+    "x-should-retry": "true",
     "content-length": Buffer.byteLength(body),
   };
-  // The standard `Retry-After` header is what the OpenAI SDK honours for its
-  // retry delay. Set SIM_NO_RETRY_AFTER=1 to omit it and emit only the
-  // ratelimit-* headers (as some providers do) — this exercises the extension's
-  // Retry-After synthesis / SDK-timing alignment. Default: include it.
+  // The standard `Retry-After` header is what pi-ai's retryProviderRequest
+  // reads for its retry delay. Set SIM_NO_RETRY_AFTER=1 to omit it and emit
+  // only the x-ratelimit-*-requests-* headers — this exercises the
+  // extension's reset synthesis from window data. Default: include it.
   if (process.env.SIM_NO_RETRY_AFTER !== "1") {
     headers["retry-after"] = String(resetSec);
   }
@@ -170,7 +212,7 @@ function rewriteHeaders(headers) {
   for (const [key, value] of Object.entries(headers)) {
     const k = key.toLowerCase();
     const isCount =
-      /^(x-)?ratelimit-(limit|remaining)(-(minute|hour|day|month))?$/.test(k);
+      /^x-ratelimit-(limit|remaining)-requests-(10s|hour|day|month)$/.test(k);
     if (isCount && value !== undefined) {
       const raw = Array.isArray(value) ? value[0] : value;
       const n = Number(raw);
@@ -211,6 +253,8 @@ function handleControl(req, res) {
       JSON.stringify({
         mode: SIM_MODE,
         divisor: DIVISOR,
+        window: SIM_WINDOW,
+        resetSec: SIM_RESET_SEC,
         requestCount,
         firstNServed,
         armedOneShot,

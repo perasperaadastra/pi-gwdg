@@ -10,12 +10,23 @@ through pi's model selector.
 ```bash
 export GWDG_API_KEY=your-key-here
 pi install git:github.com/perasperaadastra/pi-gwdg
-# Or for development:
-# pi -e ./pi-gwdg
 
 # Select a model
 /model gwdg/<model-id>
 ```
+
+### Developing on the working tree
+
+```bash
+pi -ne -e ./pi-gwdg
+```
+
+`-ne` (`--no-extensions`) matters: a plain `pi -e <path>` **adds** the working
+tree next to an installed copy of this package, so both instances register every
+handler and each response is counted twice (which corrupts the 10 s/hour
+countdown) and each event is emitted twice. The extension also refuses to
+initialise a second time per process, so a duplicate load shows up as one silent
+no-op rather than doubled bookkeeping — but `-ne -e` is the supported way.
 
 ## Commands
 
@@ -53,7 +64,11 @@ See [GWDG SAIA documentation](https://docs.hpc.gwdg.de/services/ai-services/saia
 On a 429, the extension either waits for the quota to reset (with a live
 countdown banner) or cancels the request — whichever `maxRateLimitWaitSec`
 dictates — and can share rate-limit state between concurrent pi sessions on the
-same API key so peers don't all discover a limit the hard way.
+same API key so peers don't all discover a limit the hard way. `maxRateLimitWaitSec`
+is a per-request budget for the whole wait loop, so a window held by another
+consumer of the key cannot stall a request indefinitely; when the window is held
+elsewhere, the loop gives up after a few retries instead of waiting out the whole
+budget.
 
 See **[docs/rate-limiting.md](./docs/rate-limiting.md)** for the full behavior
 and configuration, and [docs/rate-limit-internals.md](./docs/rate-limit-internals.md)

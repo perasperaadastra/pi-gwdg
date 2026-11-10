@@ -6,7 +6,7 @@
  * `rate-limits.ts` keeps its state in a module-level singleton, which is
  * per-OS-process. GWDG quota, by contrast, is per API key. Run three pi
  * sessions against the same key and each one believes it owns the full
- * `x-ratelimit-remaining-minute` allowance — each learns otherwise only by
+ * `x-ratelimit-remaining-requests-10s` allowance — each learns otherwise only by
  * burning its own request on a 429.
  *
  * The transport

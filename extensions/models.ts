@@ -208,8 +208,11 @@ export async function saveModelsToCache(models: ProviderModelConfig[], baseUrl: 
   try {
     await mkdir(cacheDir, { recursive: true });
 
-    // Strip runtime fields before caching
-    const apiModels: GwdgApiModel[] = models.map((m) => ({
+    // Strip runtime fields before caching. `mapModels` is the only producer of these
+    // and it always sets `type: "chat"` (image/classifier variants carry no token
+    // limits to store), so the union narrows here — a filter would never drop one.
+    const chatModels = models as Array<Extract<ProviderModelConfig, { type?: "chat" }>>;
+    const apiModels: GwdgApiModel[] = chatModels.map((m) => ({
       id: m.id,
       name: m.name,
       context_window: m.contextWindow,
@@ -223,7 +226,7 @@ export async function saveModelsToCache(models: ProviderModelConfig[], baseUrl: 
     };
 
     await writeFile(cachePath, JSON.stringify(cache, null, 2), "utf8");
-    debug("Saved %d models to cache", models.length);
+    debug("Saved %d models to cache", apiModels.length);
   } catch (err) {
     debug("Cache write error:", err);
   }
@@ -243,6 +246,10 @@ function mapModels(apiModels: GwdgApiModel[]): ProviderModelConfig[] {
     const vision = hasVisionCapability(m.id, m.name);
 
     return {
+      // `type: "chat"` is the discriminant of the ProviderModelConfig union
+      // (image/classifier variants have no contextWindow/maxTokens). pi omits
+      // it by default, but being explicit keeps the type narrow.
+      type: "chat",
       id: m.id,
       name: m.name ?? m.id,
       reasoning: override?.reasoning ?? false,

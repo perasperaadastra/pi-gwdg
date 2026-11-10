@@ -1,26 +1,30 @@
 {
   "name": "pi-gwdg",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "GWDG provider for pi \u2014 OpenAI-compatible models from GWDG AI services",
   "keywords": [
     "pi-package",
     "pi-gwdg"
   ],
   "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "test": "tsc && node --test \"test/*.test.mjs\""
+  },
   "pi": {
     "extensions": [
       "./extensions/index.ts"
     ]
   },
   "peerDependencies": {
-    "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*"
+    "@earendil-works/pi-ai": ">=1.5.1 <2",
+    "@earendil-works/pi-coding-agent": ">=1.5.1 <2",
+    "@earendil-works/pi-tui": ">=1.5.1 <2"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "^0.80.6",
+    "@earendil-works/pi-ai": "~1.5.1",
+    "@earendil-works/pi-coding-agent": "~1.5.1",
+    "@earendil-works/pi-tui": "~1.5.1",
     "typescript": "^5.0.0"
   }
 }

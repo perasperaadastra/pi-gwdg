@@ -17,20 +17,32 @@ The SDK throws on non-2xx HTTP responses (including 429) **before** the
 trap: the extension resolves its own `openai` copy, distinct from pi-ai's, so a
 prototype monkey-patch on the extension's copy would never fire.
 
-The wrapper is symbol-guarded (`__gwdgFetchPatched`) and scoped to the GWDG
-provider host. Everything else passes through untouched.
+The wrapper is guarded by **identity** (`globalThis.__gwdgFetchWrapper ===
+globalThis.fetch`) and scoped to the GWDG provider host. Everything else passes
+through untouched. The identity form matters because pi 1.5.1 installs its own
+fetch more than once: `configureHttpDispatcher()` → `undici.install()` runs at
+startup, again during `applyRuntimeSettings`, and on every `httpIdleTimeoutMs`
+change. pi's own guard (`globalThis.fetch === originalGlobalFetch |
+installedGlobalFetch`) leaves our wrapper in place today, but if a pi version ever
+replaces it, a boolean would leave us believing we still watch — and every 429
+would go unhandled. `installFetchInterceptor` therefore re-checks on
+`session_start` and re-chains onto whatever fetch is current.
 
 ## 429 Flow (fetch interceptor)
 
 0. **Pre-flight** (`waitForSharedRateLimit`, before `originalFetch`): host-matched read of the cross-session state file. If a peer published a still-active reset that is within `getMaxRateLimitWaitSec()`, wait it out with the same `abortableDelay` + banner as the 429 wait path. See [Cross-Session Rate-Limit State](#cross-session-rate-limit-state-extensionsshared-statets) below.
 1. HTTP 429 response received from the GWDG API; the wrapper matches the provider host.
-2. Extract `x-ratelimit-*-{minute,hour,day,month}` + `retry-after` headers; store `RateLimitWindows` in the module-level singleton (`setRateLimitState`); emit `pi:rate-limited` (if `emitRateLimitEvents`).
-3. Compute the **true** provider reset (uncapped): `retry-after` → smallest exhausted window reset → `DEFAULT_RATE_LIMIT_WAIT_SEC` fallback. Publish it to the shared state file (`publishSharedRateLimitState`) **before** the wait/cancel decision, so peers hold off either way.
-4. Decide `willWait = resetSec > 0 && resetSec <= getMaxRateLimitWaitSec()`; set `pendingRateLimitCancel = !willWait` (+ `pendingRateLimitCancelDetail`) **before** firing feedback, so the feedback knows whether a rewritten error message will carry the report.
+2. Read the body once (then rebuild the `Response` so it stays usable, with the stale `content-encoding`/`content-length` dropped since `text()` returned the decoded string), extract `x-ratelimit-*-requests-{10s,hour,day}` + `retry-after` headers (a legacy `month` window is parsed if present), and parse the **binding window** out of the body (`parseBindingWindow`). Store `RateLimitWindows` in the module-level singleton (`setRateLimitState`); emit `pi:rate-limited` (if `emitRateLimitEvents`). The body is required: `retry-after` is small regardless of which window bound (an hour-bound 429 carried `retry-after: 7` with `hour=0/900`), so it cannot identify the binding window on its own.
+3. Compute the **true** provider reset (uncapped), per binding window: 10 s → `retry-after` (retry as early as the server allows; `slidingWindowResetSec(10_000, tenSeconds.limit)` only when the hint is missing, because the window's reset header is a wall-clock formula that would over-wait); hour **and day** → `max(retry-after, slidingWindowResetSec(windowMs, limit))` — the local slot (1 h / 24 h window) when this session's own accepted requests fill the window, else the quota is held by another consumer of the key, the hint is the only bound, and the report says exactly that (`CancelDetail.peerHeld`). The header reset is deliberately not the wait for either window: the hour one is a wall-clock formula 1–2 h ahead, the day one is hours away, and a day window cannot be filled by one session through a 3-per-10 s limiter anyway (`month` → peer-held without the predictor: a month has no fixed length). No binding → `retry-after` → smallest exhausted window reset → `DEFAULT_RATE_LIMIT_WAIT_SEC`. Publish it to the shared state file (`publishSharedRateLimitState`) **before** the wait/cancel decision, so peers hold off either way — **except** on a peer-held window, where the reset is unknown and the file's single timestamp would erase a peer's still-valid hold-off. The re-429 loop is cheap **in quota** because a **429 consumes no hour/day quota** (measured 2026-11-03: counters frozen across six consecutive 429s; re-verified 2026-11-10: eight consecutive 429s, day counter untouched) — but not in wall time, which is why the loop is bounded (next step).
+4. Decide `willWait`. Two independent reasons end the wait path, and the report must distinguish them:
+   - **budget** — `resetSec > 0 && resetSec <= maxRateLimitWaitSec` fails (the reset is further away than the configured budget; `maxWaitSec: 0` fails here immediately).
+   - **exhausted** — every individual round was within budget, but the loop stopped anyway: either this request has spent the whole `maxRateLimitWaitSec` waiting across rounds (`waitedSec + resetSec > maxRateLimitWaitSec`), or a peer-held window has had `PEER_HELD_WINDOW_MAX_ROUNDS` (10) retries. The budget is per **request**, not per round; without that, a window held by another consumer of the API key keeps the loop re-deciding at ~`resetSec` per round for as long as the window stays full. Rounds against a window this session cannot fill get a round cap on top, because retrying cannot change their outcome — measured convergence of six rounds exists only for the hint-driven 10 s rounds, which keep no cap (a count there would abort requests that were about to succeed). `CancelDetail.stopped` (`"budget" | "rounds"`) and `rounds` drive the wording, so the report never claims a budget stop that did not happen. When a peer-held window is what kept the loop going, the detail also carries `peerHeld` (`{window, limit}`) so the report can name it and say that each round waited only the server's ~7 s hint, instead of implying a local slot was ageing out.
+
+   Set `pendingRateLimitCancel = !willWait` (+ `pendingRateLimitCancelDetail = {kind: "budget" | "exhausted", …}`) **before** firing feedback, so the feedback knows whether a rewritten error message will carry the report. An unconsumed cancel (the turn ended as `aborted`, or its `errorMessage` did not look like a rate limit) is dropped in `agent_end`, so its detail cannot relabel — or suppress the retry of — a later, unrelated error.
 5. Fire user feedback via `triggerRateLimitFeedback`: on the wait path, a live countdown to the **true** reset in the rate-limit banner (see below); on the cancel path, nothing — the rewritten `errorMessage` is the report (a debounced notification only fires on paths that produce no errored message).
 6. Take control of retry timing:
-   - **Wait:** `await abortableDelay(resetSec * 1000, init.signal)` **inside the interceptor**, then re-issue the request via `originalFetch` and loop on a fresh 429. The wait is done here (not delegated to the SDK via `Retry-After`) because the SDK's inter-retry sleep is **not** abortable — delegating it makes **ESC** laggy (cancel only observed after the full wait elapses); the abortable delay rejects with `AbortError` the instant `init.signal` fires, so ESC interrupts immediately.
-   - **Cancel:** rebuild the `Response` with `retry-after` deleted and `x-should-retry: false` (SDK does not retry).
+   - **Wait:** `await abortableDelay(resetSec * 1000, init.signal)` **inside the interceptor**, count the wait (`waitsDone`, `waitedSec`), then re-issue the request via `originalFetch` and loop on a fresh 429. The wait is done here (not delegated to the SDK via `Retry-After`) because the SDK's inter-retry sleep is **not** abortable — delegating it makes **ESC** laggy (cancel only observed after the full wait elapses); the abortable delay rejects with `AbortError` the instant `init.signal` fires, so ESC interrupts immediately.
+   - **Cancel:** rebuild the `Response` with `retry-after` deleted and `x-should-retry: false` (pi-ai's `retryProviderRequest` reads the header and does not retry).
 
 ## Rate-limit banner (wait path UI)
 
@@ -66,8 +78,7 @@ Implementation (`extensions/index.ts`):
 
 pi has **two** retry layers:
 
-- **OpenAI SDK retry** — governed by `retry.provider.maxRetries` (default 0);
-  controlled directly by the `x-should-retry` header the interceptor rewrites.
+- **OpenAI SDK / pi-ai retry** — pi-ai 1.5.1 calls the SDK with `maxRetries: 0` and retries in its own `retryProviderRequest`, governed by `retry.provider.maxRetries`; controlled directly by the `x-should-retry` header the interceptor rewrites (`isRetryableProviderError` checks it before looking at the status). pi 1.5.1 also caps *server-requested* delays: a `retry-after` larger than `retry.provider.maxRetryDelayMs` (default 60000) raises "Server requested Ns retry delay" instead of sleeping — another reason the cancel path deletes `retry-after`.
 - **Agent-session auto-retry** — `retry.maxRetries` (default 3, 2s/4s/8s
   backoff), a layer *above* the SDK that re-runs the whole request. It classifies
   a failure purely from the finalized assistant `errorMessage` via pi-ai's
@@ -273,7 +284,7 @@ before the scoping fixes:
   `gwdg` (e.g. `errorMessage: '429: {"type":"FreeUsageLimitError",…}'`) must emit
   **no** notification; the same message with `provider: "gwdg"` must emit exactly
   one, worded as the fallback (not as a budget-exceeded cancel).
-- `after_provider_response` with `status: 200` + `x-ratelimit-*-minute` headers and
+- `after_provider_response` with `status: 200` + `x-ratelimit-*-requests-*` headers and
   a foreign `ctx.model.provider` must leave `setStatus` untouched and
   `/gwdg-status` reporting "no rate limit data yet"; the same event with
   `provider: "gwdg"` must render the footer line.
