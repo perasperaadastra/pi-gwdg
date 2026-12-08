@@ -15,7 +15,7 @@ pi-gwdg/
 ├── AGENTS.md                       ← this file
 ├── README.md                       ← user-facing docs (commands, config, env vars)
 ├── docs/                           ← detailed docs, see below
-├── package.json                    ← pi: {extensions: ["./extensions/index.ts"]}, type: module
+├── package.json                    ← pi: {extensions: ["./extensions/index.ts"]} — ONE entry (constraint 17), type: module
 ├── tsconfig.json                   ← target es2022, module es2022, bundler
 ├── extensions/
 │   ├── index.ts                    ← Extension entry: provider registration, events, commands, fetch interceptor
@@ -24,13 +24,21 @@ pi-gwdg/
 │   ├── shared-state.ts             ← Cross-session rate-limit state over a tmpfs file (transport for the per-process singleton)
 │   ├── config.ts                   ← Config loading (global + project JSON merge), env overlay, model overrides
 │   ├── debug.ts                    ← Shared debug logging (TUI-aware, respects config/env) + file tracer
+│   ├── voice.ts                    ← GWDG Voice AI: transcription tool, /gwdg-transcribe, own undici dispatcher (called by index.ts)
+│   ├── media.ts                    ← GWDG Image AI (two image models, /gwdg-image) + embeddings tool (called by index.ts)
+│   ├── args.ts                     ← Quoted-argument parser shared by the /gwdg-* commands
 │   └── ambient.d.ts                ← Ambient type declarations for external modules
 ├── tools/
 │   ├── gwdg-sim-proxy.mjs          ← Zero-dep relay proxy for testing 429 handling against real upstream
-│   └── gwdg-header-probe.sh        ← Zero-dep live header probe (see constraint 16)
+│   ├── gwdg-header-probe.sh        ← Zero-dep live header probe (see constraint 16)
+│   ├── gwdg-voice-smoke.sh         ← Zero-dep live Voice AI upload: key, endpoint, latency, quota headers
+│   └── gwdg-media-smoke.sh         ← Live image generate/edit + embedding, asserting the measured invariants
 ├── test/
 │   ├── rate-limits.test.mjs        ← pure helpers: header parsing, parseBindingWindow, sliding predictor
-│   └── interceptor.test.mjs        ← end-to-end 429 handling against a scripted fetch
+│   ├── interceptor.test.mjs        ← end-to-end 429 handling against a scripted fetch
+│   ├── voice.test.mjs              ← Voice AI client against a scripted fetch (no network)
+│   ├── media.test.mjs              ← image models, size mapping, embeddings (scripted fetch)
+│   └── package.test.mjs            ← one-entry wiring, pinned by reading the sources
 ├── dist/                           ← Compiled JS output (tsc build target)
 └── node_modules/                   ← Installed dependencies
 ```
@@ -272,6 +280,77 @@ in `tsconfig.json`: `outDir: "dist"`, `rootDir: "extensions"`).
     in 139 s while the probing session made ~6 requests — so remaining counts are
     not "yours").
 
+17. **Voice AI (`extensions/voice.ts`) is a separate concern with its own
+    facts** (measured 2026-12-07, details in [docs/voice.md](./docs/voice.md)):
+    - It talks to `saia.gwdg.de`, whose quota (10/10 s, 900/h, 21600/d) and 429
+      body are **not** the chat provider's. Its 429s must never be fed into
+      `rate-limits.ts`: a foreign quota would corrupt the footer's 10 s/sliding
+      prediction, which is measured behaviour (constraint 16).
+    - The API accepts **unknown model names with 200**, so the tool whitelists
+      `whisper-large-v2`/`-v3`; anything else would silently run the default.
+    - `language` is a *spoken*-language hint: an unsupported code answers 500
+      (`xx` measured), a supported-but-wrong one yields fluent nonsense
+      (`de` on an English clip), never an error.
+    - A job is one long POST (no job id, no polling), so the request must outlive
+      pi's `httpIdleTimeoutMs`. `import("undici")` does **not** resolve from an
+      extension; `createRequire(process.argv[1]).resolve("undici")` returns pi's
+      own copy, and a dispatcher built from it is accepted by `globalThis.fetch`
+      (measured: plain 60469 ms `Headers Timeout Error` vs dispatch 90015 ms).
+      Keep the fallback to plain fetch — degrade, never fail.
+    - There is **one** `pi.extensions` entry: `index.ts` calls this extension's
+      factory (`await voiceExtension(pi)`) and media's, so voice, media and the
+      provider share one module graph — one config singleton, one debug context,
+      one dispatcher state. Do not re-add an entry for these files; pi keeps no
+      module cache between entries, so a second one would duplicate every import
+      they share. The `__gwdg*Active` guards remain only to survive an explicit
+      `-e extensions/voice.ts` load.
+    - `gwdg_transcribe` is `defaultActive: false`, and so are the image and
+      embedding tools: **no GWDG tool costs prompt space by default**. The
+      `/gwdg-*` commands are unaffected — pi does not gate commands on tool
+      activation — so the human paths always work.
+
+18. **Image and embedding facts live in `extensions/media.ts`** (measured
+    2026-12-07, details in [docs/media.md](./docs/media.md)):
+    - The image models are **static**: `/v1/models` lists chat models only, so
+      `flux` and `image-edit-2511` are hardcoded. They are added to the provider
+      in **both** registration sites (initial load and `/gwdg-refresh`): pi's
+      `registerProvider` merges defined keys over the previous registration, so a
+      defined `models` array **replaces** the old one — the refresh path passing
+      chat models alone would delete `gwdg_image`'s backends until the next load.
+    - `type: "image"` models are invisible to `/model` and to `getAll()`; the
+      display commands fetch them with `getModelsOfType("image", …)`.
+      `/gwdg-info` must not assume `contextWindow`/`maxTokens` exist.
+    - **Sizes**: the API documents `≤1920×1080` but floors both sides to a
+      multiple of 16 (`1920x1080` → `1920x1072`, `1024x680` → `1024x672`), and
+      rejects any height above 1080 (`1080x1920` → 422). `resolveImageSize` is
+      the single place that encodes this: it emits 16-multiples and treats 1072
+      as the cap. Do not round elsewhere.
+    - The edit backend answers **raw `image/png`** (not JSON), needs the
+      `inference-service: image-edit-2511` header, and **chooses its own
+      resolution** from the input aspect ratio — `aspectRatio`/`size` cannot be
+      honoured there; say so in a note instead of pretending. Read the real
+      dimensions back from the PNG's IHDR (`pngSize`), never from the request.
+    - Provider errors are returned as `stopReason: "error"` + `errorMessage`,
+      never thrown: codemode reads those fields and a throw reads as a script
+      crash.
+    - `gwdg_image` goes through `ctx.modelRegistry.generateImages()`. It must not
+      grow its own HTTP client — codemode and the tool share one implementation.
+      `/gwdg-image` shares `runImageGeneration` with the tool and `/gwdg-embed`
+      shares `embedReport`/`embedTexts`, so the human paths cannot drift either;
+      all three commands parse arguments with `extensions/args.ts`.
+    - The ratio/size defaults (`imageDefaultAspectRatio`, `imageDefaultSize`) are
+      resolved in `imageDefaults()` and passed into `createGenerateImages`, so the
+      provider and the tool read the same values; a caller's explicit options
+      always win. Changing where they are read means changing that seam, not the
+      two call sites.
+    - Both image endpoints are on `chat-ai.academiccloud.de`, the same host and
+      quota as chat, so the global fetch wrapper already handles their 429s. Do
+      not add a second retry path.
+    - pi has **no embedding model type**, so embeddings are tool-only: one
+      batched request, vectors to a file (4096 floats/text is ~20 KB), only a
+      cosine matrix or the top pairs inline. Unknown model ids answer 404 here,
+      so unlike Voice AI they are not whitelisted.
+
 ### Related Docs
 
 - [README.md](./README.md) — commands, env vars, config files, cross-extension events
@@ -280,4 +359,6 @@ in `tsconfig.json`: `outDir: "dist"`, `rootDir: "extensions"`).
 - [docs/configuration.md](./docs/configuration.md) — env vars, config file schema, thinking level map
 - [docs/rate-limiting.md](./docs/rate-limiting.md) — user-facing rate-limit behavior
 - [docs/events.md](./docs/events.md) — cross-extension rate-limit event bus
+- [docs/voice.md](./docs/voice.md) — Voice AI endpoint, models, formats, limits, idle-timeout escape hatch
+- [docs/media.md](./docs/media.md) — Image AI models, size caps (16-multiples, portrait limit), embeddings
 - [GWDG SAIA docs](https://docs.hpc.gwdg.de/services/ai-services/saia/)

@@ -85,6 +85,46 @@ export interface GwdgConfig {
    * Default: 1000 (0 = no jitter)
    */
   sharedStateJitterMs?: number;
+  /**
+   * Default Voice AI model for `gwdg_transcribe` and `/gwdg-transcribe` when the
+   * call does not name one (see voice.ts for the supported ids).
+   *
+   * Env var: PI_GWDG_VOICE_MODEL
+   * Default: "whisper-large-v2"
+   */
+  voiceDefaultModel?: string;
+  /**
+   * Default Voice AI output format: "text", "srt", "vtt" or "json".
+   *
+   * Env var: PI_GWDG_VOICE_FORMAT
+   * Default: "text"
+   */
+  voiceDefaultFormat?: string;
+  /**
+   * Directory Voice AI writes transcripts to. Empty means a temp directory —
+   * the bash tool's convention for output too long for the context. A leading
+   * `~` is expanded; the directory is created on demand.
+   *
+   * Env var: PI_GWDG_VOICE_OUT_DIR
+   * Default: "" (temp)
+   */
+  voiceOutDir?: string;
+  /**
+   * Default resolution label for GWDG image generation: "1K", "2K" or "4K"
+   * (the API caps every image at 1920 wide and 1072 high).
+   *
+   * Env var: PI_GWDG_IMAGE_SIZE
+   * Default: "1K"
+   */
+  imageDefaultSize?: string;
+  /**
+   * Default aspect ratio for GWDG image generation, e.g. "16:9". Portrait
+   * ratios are height-bound, so 9:16 renders at 608 wide.
+   *
+   * Env var: PI_GWDG_IMAGE_ASPECT_RATIO
+   * Default: "1:1"
+   */
+  imageDefaultAspectRatio?: string;
 }
 
 /** Per-model config overrides (optional fields merged on top of API data). */
@@ -136,6 +176,11 @@ function getDefaultConfig(): Required<GwdgConfig> {
     sharedRateLimitState: true,
     sharedStateDir: "",
     sharedStateJitterMs: DEFAULT_SHARED_STATE_JITTER_MS,
+    voiceDefaultModel: "whisper-large-v2",
+    voiceDefaultFormat: "text",
+    voiceOutDir: "",
+    imageDefaultSize: "1K",
+    imageDefaultAspectRatio: "1:1",
   };
 }
 
@@ -332,6 +377,26 @@ export function refreshConfig(cwd: string, force = false): Required<GwdgConfig> 
       config.sharedStateJitterMs = n;
     }
   }
+  const voiceModelRaw = process.env.PI_GWDG_VOICE_MODEL;
+  if (voiceModelRaw !== undefined && voiceModelRaw !== "") {
+    config.voiceDefaultModel = voiceModelRaw.trim();
+  }
+  const voiceFormatRaw = process.env.PI_GWDG_VOICE_FORMAT;
+  if (voiceFormatRaw !== undefined && voiceFormatRaw !== "") {
+    config.voiceDefaultFormat = voiceFormatRaw.trim();
+  }
+  const voiceOutDirRaw = process.env.PI_GWDG_VOICE_OUT_DIR;
+  if (voiceOutDirRaw !== undefined && voiceOutDirRaw !== "") {
+    config.voiceOutDir = voiceOutDirRaw;
+  }
+  const imageSizeRaw = process.env.PI_GWDG_IMAGE_SIZE;
+  if (imageSizeRaw !== undefined && imageSizeRaw !== "") {
+    config.imageDefaultSize = imageSizeRaw.trim().toUpperCase();
+  }
+  const imageRatioRaw = process.env.PI_GWDG_IMAGE_ASPECT_RATIO;
+  if (imageRatioRaw !== undefined && imageRatioRaw !== "") {
+    config.imageDefaultAspectRatio = imageRatioRaw.trim();
+  }
 
   // Log on first load if debug enabled
   if (config.debug && force) {
@@ -344,6 +409,8 @@ export function refreshConfig(cwd: string, force = false): Required<GwdgConfig> 
     debug("  sharedRateLimitState: %s", config.sharedRateLimitState);
     debug("  sharedStateDir: %s", config.sharedStateDir || "(auto)");
     debug("  sharedStateJitterMs: %d", config.sharedStateJitterMs);
+    debug("  voice: %s -> %s, out %s", config.voiceDefaultModel, config.voiceDefaultFormat, config.voiceOutDir || "(temp)");
+    debug("  image: %s at %s", config.imageDefaultAspectRatio, config.imageDefaultSize);
     debug("  modelOverrides: %d entries", Object.keys(config.modelOverrides ?? {}).length);
   }
 
@@ -391,6 +458,11 @@ export type SettingValue = string | number | boolean | undefined;
  * | sharedStateDir       | string  | any path ("" = auto)    |
  * | sharedStateJitterMs  | number  | 0-60000                 |
  * | baseUrl              | string  | any URL                 |
+ * | voiceDefaultModel    | string  | a Voice AI model id     |
+ * | voiceDefaultFormat   | string  | text/srt/vtt/json       |
+ * | voiceOutDir          | string  | any path ("" = temp)    |
+ * | imageDefaultSize     | string  | 1K / 2K / 4K            |
+ * | imageDefaultAspect   | string  | "16:9" style ratio      |
  */
 export function setSetting(
   key: string,
@@ -421,6 +493,30 @@ export function setSetting(
     config.sharedStateJitterMs = Math.max(0, Math.min(60_000, value));
   } else if (key === "baseUrl" && typeof value === "string") {
     config.baseUrl = value;
+  } else if (key === "voiceDefaultModel" && typeof value === "string") {
+    // Not validated against the model list here: config.ts must not import
+    // voice.ts (voice.ts imports this module). voice.ts rejects a bad id with
+    // the list of supported ones, and the settings dialog only offers those.
+    config.voiceDefaultModel = value.trim();
+  } else if (key === "voiceDefaultFormat" && typeof value === "string") {
+    const format = value.trim().toLowerCase();
+    if (format === "text" || format === "srt" || format === "vtt" || format === "json") {
+      config.voiceDefaultFormat = format;
+    }
+  } else if (key === "voiceOutDir" && typeof value === "string") {
+    config.voiceOutDir = value.trim();
+  } else if (key === "imageDefaultSize" && typeof value === "string") {
+    const size = value.trim().toUpperCase();
+    if (size === "1K" || size === "2K" || size === "4K") {
+      config.imageDefaultSize = size;
+    }
+  } else if (key === "imageDefaultAspectRatio" && typeof value === "string") {
+    const ratio = value.trim();
+    // Shape only: the exact ratio set lives in media.ts, and an unknown ratio is
+    // handled there (ignored with a note) instead of silently rewritten here.
+    if (/^\d+(?:\.\d+)?:\d+(?:\.\d+)?$/.test(ratio)) {
+      config.imageDefaultAspectRatio = ratio;
+    }
   }
 
   // Persist to project config file if requested
@@ -530,6 +626,38 @@ export function getConfiguredSharedStateDir(): string {
 export function getSharedStateJitterMs(): number {
   const ms = config.sharedStateJitterMs;
   return Number.isFinite(ms) && ms >= 0 ? ms : DEFAULT_SHARED_STATE_JITTER_MS;
+}
+
+/**
+ * Default Voice AI model id (voice.ts validates it and lists the alternatives).
+ */
+export function getVoiceDefaultModel(): string {
+  const model = config.voiceDefaultModel;
+  return model && model.length > 0 ? model : "whisper-large-v2";
+}
+
+/** Default Voice AI output format: text, srt, vtt or json. */
+export function getVoiceDefaultFormat(): string {
+  const format = config.voiceDefaultFormat;
+  return format === "srt" || format === "vtt" || format === "json" ? format : "text";
+}
+
+/**
+ * Directory Voice AI transcripts are written to, or "" for a temp directory.
+ */
+export function getVoiceOutDir(): string {
+  return config.voiceOutDir ?? "";
+}
+
+/** Default resolution label for image generation: 1K, 2K or 4K. */
+export function getImageDefaultSize(): string {
+  const size = config.imageDefaultSize;
+  return size === "2K" || size === "4K" ? size : "1K";
+}
+
+/** Default aspect ratio for image generation, e.g. "16:9". */
+export function getImageDefaultAspectRatio(): string {
+  return config.imageDefaultAspectRatio ?? "1:1";
 }
 
 /**

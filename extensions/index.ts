@@ -88,6 +88,8 @@ import { extractRateLimitsFromHeaders, extractRetryAfter, parseBindingWindow, ge
 import { refreshConfig, config, apiKey as cfgApiKey, isRateLimitEmitEnabled, getFooterTimeoutMs, getMaxRateLimitWaitSec, isSharedRateLimitStateEnabled, getSharedStateJitterMs, setSetting, persistSettings, recordProviderRegistration, setModelOverride, removeModelOverride, getOverrideModelIds, getModelOverride, } from "./config.js";
 import { readSharedRateLimitState, publishSharedRateLimitState, getSharedStateDiagnostics } from "./shared-state.js";
 import { debug, trace, setDebugCtx, clearDebugCtx } from "./debug.js";
+import voiceExtension, { voiceStatusLine } from "./voice.js";
+import mediaExtension, { ASPECT_RATIOS, IMAGE_SIZES, MEDIA_IMAGE_API, createGenerateImages, imageDefaults, imageModels } from "./media.js";
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -1474,7 +1476,10 @@ async function register(
         baseUrl,
         apiKey: `$${ENV_VAR_KEY}`,
         api: "openai-completions",
-        models,
+        // Chat models come from the API; the image models are fixed, because
+        // `/v1/models` lists chat models only (measured 2026-12-07).
+        models: [...models, ...imageModels(baseUrl)],
+        images: { [MEDIA_IMAGE_API]: { generateImages: createGenerateImages(baseUrl, imageDefaults) } },
     });
     recordProviderRegistration(models.length);
     // -----------------------------------------------------------------------
@@ -1767,7 +1772,9 @@ async function register(
             lines.push(`├─ Endpoint: ${config.baseUrl}`);
             lines.push(`├─ API key: ${cfgApiKey ? "✅ configured" : "❌ not set"} (env: ${ENV_VAR_KEY})`);
             lines.push(`├─ Active: ${currentProvider === PROVIDER_NAME ? "✅ yes" : "❌ no (select a GWDG model with /model)"}`);
-            lines.push(`├─ Models: ${models.length} cached`);
+            const imageIds = imageModels(config.baseUrl).map((m) => m.id);
+            lines.push(`├─ Models: ${models.length} cached · ${imageIds.length} image (${imageIds.join(", ")})`);
+            lines.push(`├─ ${voiceStatusLine()}`);
             // Config summary
             lines.push("├─ Config:");
             lines.push(`│  ├─ Cache TTL: ${config.modelCacheTtlDays}d`);
@@ -1830,7 +1837,22 @@ async function register(
                 ctx.ui.notify("Usage: /gwdg-info <model-id>", "warning");
                 return;
             }
-            // Find model from currently registered models
+            // Find model from currently registered models: chat first, then the
+            // image models, which carry no context window or token limits.
+            const imageModel = (ctx.modelRegistry.getModelsOfType("image", PROVIDER_NAME) ?? []).find((m: { id: string }) => m.id === modelId) as
+                | { id: string; name?: string; input: string[]; output?: string[]; baseUrl?: string }
+                | undefined;
+            if (imageModel) {
+                ctx.ui.notify([
+                    `Model: ${imageModel.id}`,
+                    `├─ Kind: image (no chat; reached via codemode models.generateImages or the gwdg_image tool)`,
+                    `├─ Input: ${imageModel.input.join(", ")}`,
+                    `├─ Output: ${(imageModel.output ?? ["image"]).join(", ")}`,
+                    `├─ Endpoint: ${imageModel.baseUrl ?? config.baseUrl}`,
+                    `└─ Cost: free (all zero)`,
+                ].join("\n"), "info");
+                return;
+            }
             let model = ctx.modelRegistry.find(PROVIDER_NAME, modelId);
             if (!model) {
                 ctx.ui.notify(`Model "${modelId}" not found in GWDG provider.`, "error");
@@ -1849,9 +1871,12 @@ async function register(
     pi.registerCommand("gwdg-models", {
         description: "List all available GWDG models with their capabilities and current demand",
         handler: async (_args: string | undefined, ctx: import("@earendil-works/pi-coding-agent").ExtensionCommandContext) => {
-            // Get all GWDG models from the registry
-            const allModels = ctx.modelRegistry.getAll().filter((m: { provider: string }) => m.provider === PROVIDER_NAME);
-            if (allModels.length === 0) {
+            // Get all GWDG models from the registry. Image models are a separate
+            // type: `getAll()` is the chat catalog, so they are fetched explicitly
+            // (and filtered out of the chat groups if a pi version ever mixes them).
+            const allModels = ctx.modelRegistry.getAll().filter((m: { provider: string; type?: string }) => m.provider === PROVIDER_NAME && m.type !== "image");
+            const imageModelList = (ctx.modelRegistry.getModelsOfType("image", PROVIDER_NAME) ?? []) as unknown as { id: string }[];
+            if (allModels.length === 0 && imageModelList.length === 0) {
                 ctx.ui.notify("No GWDG models available. Run /gwdg-refresh to fetch them.", "warning");
                 return;
             }
@@ -1866,17 +1891,19 @@ async function register(
                 groups.push({ label: "Vision", models: visionModels });
             if (embeddingModels.length > 0)
                 groups.push({ label: "Embeddings", models: embeddingModels });
+            if (imageModelList.length > 0)
+                groups.push({ label: "Image", models: imageModelList });
             // Demand is live load data, so it is fetched fresh instead of read from the
             // model cache. A failure (no key, offline) just drops the column.
             const demand = await fetchModelDemand(config.baseUrl, cfgApiKey);
             // The demand values carry no label of their own — the "demand" column header on
             // the title line sits directly above them, so both need the same column start.
-            const idWidth = Math.max(...allModels.map((m: { id: string }) => m.id.length));
+            const idWidth = Math.max(...allModels.map((m: { id: string }) => m.id.length), ...imageModelList.map((m) => m.id.length));
             const DEMAND_HEADER = "demand";
             const demandCol = "   ".length + "├─".length + 1 + idWidth + 2; // connector + branch + space + id + gutter
             const demandWidth = DEMAND_HEADER.length;
             const lines = [];
-            const title = `GWDG Models (${allModels.length} total)`;
+            const title = `GWDG Models (${allModels.length + imageModelList.length} total)`;
             if (demand) {
                 lines.push(`${title.padEnd(Math.max(demandCol, title.length + 2))}${DEMAND_HEADER}`);
             }
@@ -1923,12 +1950,16 @@ async function register(
             await saveModelsToCache(freshModels, config.baseUrl);
             models = freshModels;
             recordProviderRegistration(freshModels.length);
-            // Re-register the provider with fresh models
+            // Re-register the provider with fresh models. The image models are
+            // static (the API does not list them), so they ride along again —
+            // dropping them here would silently remove `gwdg_image`'s backends
+            // until the next load.
             pi.registerProvider(PROVIDER_NAME, {
                 baseUrl: config.baseUrl,
                 apiKey: `$${ENV_VAR_KEY}`,
                 api: "openai-completions",
-                models: freshModels,
+                models: [...freshModels, ...imageModels(config.baseUrl)],
+                images: { [MEDIA_IMAGE_API]: { generateImages: createGenerateImages(config.baseUrl, imageDefaults) } },
             });
             ctx.ui.notify(`Refreshed: ${freshModels.length} models loaded from GWDG API.`, "info");
         },
@@ -2008,6 +2039,30 @@ async function register(
                         values: ["0ms", "250ms", "500ms", "1000ms", "2000ms", "5000ms"],
                     },
                     {
+                        id: "voiceDefaultModel",
+                        label: "Voice AI model",
+                        currentValue: config.voiceDefaultModel,
+                        values: ["whisper-large-v2", "whisper-large-v3"],
+                    },
+                    {
+                        id: "voiceDefaultFormat",
+                        label: "Voice AI format",
+                        currentValue: config.voiceDefaultFormat,
+                        values: ["text", "srt", "vtt", "json"],
+                    },
+                    {
+                        id: "imageDefaultSize",
+                        label: "Image AI size",
+                        currentValue: config.imageDefaultSize,
+                        values: [...IMAGE_SIZES],
+                    },
+                    {
+                        id: "imageDefaultAspectRatio",
+                        label: "Image AI aspect ratio",
+                        currentValue: config.imageDefaultAspectRatio,
+                        values: [...ASPECT_RATIOS],
+                    },
+                    {
                         id: "modelOverrides",
                         label: "Model overrides",
                         currentValue: `${getOverrideModelIds().length} override(s)`,
@@ -2036,9 +2091,10 @@ async function register(
                 () => {
                     // Every toggle the dialog offers must be listed here or the
                     // change is applied live and then silently lost on close.
-                    // `sharedStateDir` is deliberately absent: it has no dialog
-                    // entry, so writing it would only overwrite a config-file value
-                    // with whatever happened to be resolved.
+                    // `sharedStateDir` and `voiceOutDir` are deliberately absent:
+                    // they have no dialog entry, so writing them would only
+                    // overwrite a config-file value with whatever happened to be
+                    // resolved.
                     const settings: Record<string, import("./config.js").SettingValue | Record<string, unknown>> = {
                         hideFooter: config.hideFooter,
                         debug: config.debug,
@@ -2048,6 +2104,10 @@ async function register(
                         maxRateLimitWaitSec: config.maxRateLimitWaitSec,
                         sharedRateLimitState: config.sharedRateLimitState,
                         sharedStateJitterMs: config.sharedStateJitterMs,
+                        voiceDefaultModel: config.voiceDefaultModel,
+                        voiceDefaultFormat: config.voiceDefaultFormat,
+                        imageDefaultSize: config.imageDefaultSize,
+                        imageDefaultAspectRatio: config.imageDefaultAspectRatio,
                     };
                     // Only persist modelOverrides when non-empty so that an
                     // empty `{}` from a user who never opened the overrides
@@ -2952,6 +3012,26 @@ async function register(
             case "sharedStateJitterMs":
                 setSetting(id, parseJitter(rawValue));
                 break;
+            case "voiceDefaultModel":
+            case "voiceDefaultFormat":
+            case "imageDefaultSize":
+            case "imageDefaultAspectRatio":
+                setSetting(id, rawValue);
+                break;
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Tool domains — one entry, one module graph.
+    //
+    // voice.ts and media.ts register their tools and commands themselves; this
+    // factory calls them so `package.json` lists a single entry. Sharing one
+    // module graph is what keeps the config singleton, the debug context and the
+    // voice dispatcher state single: as separate entries each was a second
+    // instance, which needed a globalThis mirror (voice) and sent their debug
+    // output to console.log instead of the UI. Their own `__gwdg*Active` guards
+    // remain as protection against an explicit `-e extensions/voice.ts` load.
+    // -----------------------------------------------------------------------
+    await voiceExtension(pi);
+    await mediaExtension(pi);
 }

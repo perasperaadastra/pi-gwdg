@@ -11,7 +11,7 @@ pi-gwdg/
 ├── AGENTS.md                       ← agent-facing docs, points here
 ├── README.md                       ← user-facing docs (commands, config, env vars)
 ├── docs/                           ← detailed docs (this directory)
-├── package.json                    ← pi: {extensions: ["./extensions/index.ts"]}, type: module
+├── package.json                    ← pi: {extensions: ["./extensions/index.ts"]} — ONE entry, see below
 ├── package-lock.json               ← npm lockfile
 ├── tsconfig.json                   ← target es2022, module es2022, bundler
 ├── extensions/
@@ -21,12 +21,24 @@ pi-gwdg/
 │   ├── shared-state.ts             ← Cross-session rate-limit state over a tmpfs file (transport for the per-process singleton)
 │   ├── config.ts                   ← Config loading (global + project JSON merge), env overlay, model overrides
 │   ├── debug.ts                    ← Shared debug logging (TUI-aware, respects config/env) + file tracer
+│   ├── voice.ts                    ← GWDG Voice AI: transcription tool, /gwdg-transcribe, own undici dispatcher
 │   └── ambient.d.ts                ← Ambient type declarations for external modules
 ├── tools/
 │   └── gwdg-sim-proxy.mjs          ← Zero-dep relay proxy for testing 429 handling against real upstream
 ├── dist/                           ← Compiled JS output (tsc build target)
 └── node_modules/                   ← Installed dependencies
 ```
+
+## One Extension Entry
+
+`pi.extensions` lists only `./extensions/index.ts`; that factory calls
+`await voiceExtension(pi)` and `await mediaExtension(pi)` at its end, so voice,
+media and the provider share one module graph per session: one config singleton,
+one debug context, one dispatcher state. Keep the list single — pi declares no
+shared module cache between entries, so a second one would instantiate every
+module it imports again. Tool activation is independent of this: the three tools
+are `defaultActive: false`, so prompt cost does not depend on which module
+loaded.
 
 ## Provider Registration
 
@@ -123,9 +135,44 @@ admission rate.
 
 ## Ambient Type Declarations (`extensions/ambient.d.ts`)
 
-- Declares types for Node.js built-ins (`node:fs`, `node:path`, `node:fs/promises`, `node:os`, `node:crypto`, `process`) and external modules (`@earendil-works/pi-tui`, `@earendil-works/pi-coding-agent`).
+- Declares types for Node.js built-ins (`node:fs`, `node:path`, `node:fs/promises`, `node:os`, `node:crypto`, `node:module`, `node:url`, `process`).
+- The pi packages are deliberately **not** declared here: an ambient `declare module` would shadow their real types (see constraint 8 in [AGENTS.md](../AGENTS.md)).
 - Allows `tsc --noEmit` to pass without requiring `@types/node` or a fully-formed package.json in node_modules.
 - Never loaded at runtime — only used by the TypeScript compiler.
+
+## Voice AI (`extensions/voice.ts`)
+
+Loaded by `index.ts` (`await voiceExtension(pi)`, one entry in `pi.extensions`).
+Talks to `https://saia.gwdg.de/v1` only — it
+never touches the chat provider's state or the fetch interceptor. Endpoint,
+models, formats, measured limits and the idle-timeout escape hatch are in
+[docs/voice.md](./voice.md); the invariants are constraint 17 in
+[AGENTS.md](../AGENTS.md).
+
+| Surface | Detail |
+|---------|--------|
+| Tool | `gwdg_transcribe`: local file → text/srt/vtt/json, truncation contract of the bash tool, temp file for the overflow |
+| Command | `/gwdg-transcribe <file> [--srt\|--vtt\|--json\|--diarize\|--translate] [--lang=xx] [--model=…] [--out=…] [--terms="…"]` |
+| Status | One line in `/gwdg-status`: endpoint, key, configured model → format, output directory, whether long jobs get their own dispatcher |
+| Transport | Own `EnvHttpProxyAgent` (no idle timeouts) from pi's undici, resolved via `createRequire(process.argv[1])`; plain fetch as fallback |
+| 429 | `retry-after` + 1 s, ≤3 rounds, then the server's own words; never published into `rate-limits.ts` |
+
+## Media and vectors (`extensions/media.ts`)
+
+Loaded by `index.ts` like voice. Adds two `type: "image"` models to the `gwdg`
+provider registration (plus the `images["media-images"]` implementation) and the
+`gwdg_image` / `gwdg_embed` tools. Endpoints, size caps, timings and the vectors
+format are in [media.md](./media.md); the invariants are constraint 18 in
+[AGENTS.md](../AGENTS.md).
+
+| Surface | Detail |
+|---------|--------|
+| Models | `flux` (text→image, `/images/generations`, JSON) and `image-edit-2511` (image+prompt→image, `/images/edits`, multipart, raw PNG) — both cost zero, both invisible to `/model` |
+| Codemode | `models.getModelOfType("image", "gwdg", "flux")` → `models.generateImages(model, { input }, { aspectRatio, size })` |
+| Tools | `gwdg_image` (generates/edits, writes a PNG, shows it) and `gwdg_embed` (1–32 texts, vectors to a file, cosine matrix inline) |
+| Size mapping | `resolveImageSize`: 16-multiples, `width ≤ 1920`, `height ≤ 1072`, portrait height-bound; every clamp reported |
+| Errors | `stopReason: "error"` + `errorMessage`, never a throw |
+| Quota | Same host and windows as chat, so the existing 429 wrapper covers it |
 
 ## Commands
 
@@ -136,7 +183,10 @@ admission rate.
 | `/gwdg-models` | Inline | None | Lists all GWDG models grouped by capability (text / vision / embeddings) with tree formatting, plus a right-aligned `demand` column whose header sits on the title line directly above the values (the values themselves carry no label, so the two column starts must stay in sync). Demand is a live load value, so it is fetched from `/models` on every invocation (`fetchModelDemand`) rather than read from the model cache; if the fetch fails (no API key, offline) the column is dropped and the header says `demand unavailable` |
 | `/gwdg-refresh` | Inline | None | Force-fetch models from API, re-read config, update cache, re-register provider |
 | `/gwdg-simulate-ratelimit [seconds]` | Inline | reset seconds (default 30) | Drives `triggerRateLimitFeedback` with `willWait` computed from `maxRateLimitWaitSec` — exercises the countdown banner / cancel report + wait-vs-cancel without a real 429. Passes `simulated: true`, which wires the interrupt key to the banner (see [rate-limit-internals.md](./rate-limit-internals.md#cancel-key-detached-waits)); ESC clears the wait state (`clearRateLimitWait`, so `/gwdg-status` stops reporting a rate limit) and notifies |
-| `/gwdg-settings [scope]` | Inline → TUI submenu | `project` (default) or `global` | Interactive TUI editor: hide footer, debug, footer timeout, cache TTL, max rate-limit wait, emit rate limit events + **model overrides submenu** (add/edit/delete per-model overrides with field-level editor for maxTokens, contextWindow, reasoning, input, thinkingLevelMap) |
+| `/gwdg-settings [scope]` | Inline → TUI submenu | `project` (default) or `global` | Interactive TUI editor: hide footer, debug, footer timeout, cache TTL, max rate-limit wait, emit rate limit events, Voice AI model and format, Image AI size and aspect ratio + **model overrides submenu** (add/edit/delete per-model overrides with field-level editor for maxTokens, contextWindow, reasoning, input, thinkingLevelMap) |
+| `/gwdg-image <prompt>` | Inline (`media.ts`) | prompt + `--ratio/--size/--image/--seed/--out` | Generate or edit an image through the registered image models; no model turn, same `runImageGeneration` path as the tool |
+| `/gwdg-embed <text>…` | Inline (`media.ts`) | one text per argument + `--model/--out` | Embed and compare texts; prints the cosine matrix, writes the vectors |
+| `/gwdg-transcribe <file>` | Inline (`voice.ts`) | file + flags | Transcribe/translate/subtitle one local file through GWDG Voice AI; reports model, chars, bytes, elapsed time and where the result went |
 
 ### Autocomplete for `/gwdg-settings`
 

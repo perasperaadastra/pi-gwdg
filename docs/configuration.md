@@ -15,6 +15,13 @@
 | `PI_GWDG_SHARED_STATE` | No | Share rate-limit state between concurrent pi sessions (default: on). `0`/`false` disables, `1`/`true` enables. See [Cross-Session Rate Limit Coordination](./rate-limiting.md#cross-session-rate-limit-coordination). |
 | `PI_GWDG_SHARED_STATE_DIR` | No | Directory for the shared state file. Default: `$XDG_RUNTIME_DIR/pi-gwdg`, falling back to `${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/extensions/gwdg-state`. |
 | `PI_GWDG_SHARED_STATE_JITTER_MS` | No | Max random extra delay in ms when waking from a shared-state wait, so peers don't fire in lockstep (default: `1000`, clamped `0`–`60000`). |
+| `PI_GWDG_VOICE_MODEL` | No | Default Voice AI model for `gwdg_transcribe`/`/gwdg-transcribe` (default: `whisper-large-v2`; `whisper-large-v3` is the other supported id). See [Voice AI](./voice.md). |
+| `PI_GWDG_VOICE_FORMAT` | No | Default Voice AI output format: `text`, `srt`, `vtt` or `json` (default: `text`). |
+| `PI_GWDG_VOICE_OUT_DIR` | No | Directory transcripts are written to (default: `""` = a temp directory). Created on demand; a leading `~` is expanded. |
+| `PI_GWDG_IMAGE_SIZE` | No | Default resolution label for image generation: `1K`, `2K` or `4K` (default: `1K`; the API caps images at 1920 wide and 1072 high). See [Image AI](./media.md). |
+| `PI_GWDG_IMAGE_ASPECT_RATIO` | No | Default aspect ratio for image generation, e.g. `16:9` (default: `1:1`). Portrait ratios are height-bound. |
+| `GWDG_VOICE_URL` | No | Voice AI base URL (default: `https://saia.gwdg.de/v1`). Not part of the config file — env only. |
+| `GWDG_VOICE_API_KEY` | No | Voice AI API key, falling back to `GWDG_API_KEY`. Env only. |
 
 ## Configuration Files
 
@@ -52,6 +59,18 @@ Environment variables take precedence over both.
   // Max random extra delay (ms) when waking from a shared-state wait
   // (default: 1000, clamped 0–60000; 0 = no jitter)
   "sharedStateJitterMs": 1000,
+  // Voice AI defaults for gwdg_transcribe / /gwdg-transcribe
+  // (model: whisper-large-v2 | whisper-large-v3)
+  "voiceDefaultModel": "whisper-large-v2",
+  // Output format of the transcript: text | srt | vtt | json
+  "voiceDefaultFormat": "text",
+  // Where transcripts are written. "" = a temp directory; a leading ~ is expanded.
+  "voiceOutDir": "",
+  // Image generation defaults (tool and codemode alike).
+  // Size: 1K | 2K | 4K — the API caps images at 1920x1072.
+  "imageDefaultSize": "1K",
+  // Aspect ratio: "1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9".
+  "imageDefaultAspectRatio": "1:1",
   // Per-model overrides — merge on top of API metadata
   "modelOverrides": {
     "some-model-id": {
